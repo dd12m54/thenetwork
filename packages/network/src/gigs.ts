@@ -231,7 +231,7 @@ export function gigProblem(p: GigPosting, now: number): string | undefined {
   if (!Number.isInteger(p.slots) || !gigSlotsAllowed(p.slots)) return "invalid_slots";
   if (!["onsite", "hybrid", "remote"].includes(p.mode)) return "invalid_mode";
   if (postingNeedsArea(p.status !== "active", p.mode === "remote", isKnownGigArea(p.area, p.city))) return "missing_area";
-  if (p.windowStart !== undefined || p.windowEnd !== undefined) {
+  if (p.status === "active" && (p.windowStart !== undefined || p.windowEnd !== undefined)) {
     if (p.windowStart === undefined || p.windowEnd === undefined || !gigWindowValid(now, p.windowStart, p.windowEnd)) {
       return "invalid_window";
     }
