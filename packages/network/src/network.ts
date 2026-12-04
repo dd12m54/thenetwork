@@ -11751,24 +11751,24 @@ export class ConsentNetwork implements NetworkUnderTest {
 
   // ================================================================== peon job seats (#9, jobs.ts)
   /**
-   * An engine proposal for a job seat, as the hiring manager's item: the seat id becomes the manager
+   * An engine proposal for a job or gig seat, as its owner's item: the seat id becomes the owner
    * (who answers for it), and the item remembers the seat so the engine's views keep seeing it
    * (seatView). Undefined: the seat has no manager on the record (it is never proposed). Proposals
    * without a seat pass through unchanged.
    */
   private seatRoute(p: EngineProposal): SeatProposal | undefined {
-    const seat = p.participants.find(isSeatId);
+    const seat = p.participants.find(isAnyBusinessSeatId);
     if (!seat) return p;
     const rec = this.record(seat);
     const manager = rec ? seatOwnerOf(rec) : undefined;
-    if (!manager || p.participants.includes(manager) || p.participants.filter(isSeatId).length !== 1) return undefined;
+    if (!manager || p.participants.includes(manager) || p.participants.filter(isAnyBusinessSeatId).length !== 1) return undefined;
     const candidate = p.participants.find(id => id !== seat);
     const bound = candidate && p.participants.length === 2 ? this.hireSeatFor({ id: seat, manager }, candidate) : undefined;
     if (!bound) return undefined;
     const swap = (id: MemberId) => (id === seat ? manager : id);
     const keys = <T>(o: Record<MemberId, T> | undefined): Record<MemberId, T> => Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [swap(k), v]));
     return {
-      ...p, participants: p.participants.map(swap), alternates: (p.alternates ?? []).filter(a => !isSeatId(a) && a !== manager),
+      ...p, participants: p.participants.map(swap), alternates: (p.alternates ?? []).filter(a => !isAnyBusinessSeatId(a) && a !== manager),
       explanations: keys(p.explanations), roles: keys(p.roles), ...(p.anchor ? { anchor: { ...p.anchor, id: swap(p.anchor.id) } } : {}), seat: bound,
     };
   }
@@ -11824,7 +11824,7 @@ export class ConsentNetwork implements NetworkUnderTest {
 
   /** The job title of a seat (its posting's "Hire: <title>"), for the seat copy. */
   private seatTitle(seat: MemberId): string {
-    return (this.snapshotCached().intents.find(i => i.memberId === seat)?.objective ?? "").replace(/^Hire:\s*/i, "") || "the role";
+    return (this.snapshotCached().intents.find(i => i.memberId === seat)?.objective ?? "").replace(/^(?:Hire|Gig):\s*/i, "") || "the role";
   }
 
   /** Eligibility inside one proposal: the hiring manager of a seat item is checked as a manager (managerProblem), everyone else as usual. */
@@ -11840,7 +11840,7 @@ export class ConsentNetwork implements NetworkUnderTest {
   managerProblem(id: MemberId): "adults_only" | "not_ready" | "opt_in" | undefined {
     if (this.declinedIds.has(id)) return "not_ready";
     const r = this.record(id);
-    if (!r || isSeatId(id)) return "not_ready";
+    if (!r || isAnyBusinessSeatId(id)) return "not_ready";
     const m = this.member(id);
     this.syncRecord(m);
     if (!canBeMatched(r.age) || m.minor || m.minorSignal || m.ageConflict || m.minorReported) return "adults_only";
