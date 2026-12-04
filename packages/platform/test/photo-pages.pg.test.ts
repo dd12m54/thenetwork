@@ -614,4 +614,48 @@ describe.skipIf(!pgAvailable)("photo pages: one step each, from a link, for the 
     expect(await viewLinks()).toEqual(before);
     await watcher.close();
   }, T);
+
+  // spec/photoRelayItem.md, "A yes counts only for the proposal the member was just shown" and
+  // "The check page serves only photos from its proposal": after a re-proposal, the check page
+  // shows exactly the new proposal, the old link and old revision consent to nothing, and a
+  // photo offered again after a take-back lists as waiting for the match again.
+  test("after a re-proposal, the check page shows the new proposal and only its revision sends", async () => {
+    const w = await world();
+    const first = await w.draft([1]);
+    const opened = await w.call("open", { token: w.token(first.link!) });
+    expect(opened.body).toMatchObject({ purpose: "check", revision: 1, proposed: [1] });
+    const phone = opened.cookie!;
+
+    const second = await w.draft([2, 3]);
+    expect(await w.call("open", { token: w.token(first.link!) }, phone)).toMatchObject({ status: 410, body: { error: "link_expired" } });
+    const reopened = await w.call("open", { token: w.token(second.link!) }, phone);
+    expect(reopened.body).toMatchObject({ purpose: "check", revision: 2, proposed: [2, 3] });
+    const third = await w.call("image", { token: w.token(second.link!), n: 3 }, phone);
+    expect(third.status).toBe(200);
+    expect(w.numberOf({ bytes: third.bytes!, contentType: "image/jpeg" })).toBe(3);
+
+    const picked = await w.call("answer", { token: w.token(second.link!), revision: 2, answer: "pick", numbers: [2] }, phone);
+    expect(picked).toMatchObject({ status: 200, body: { state: "proposed", proposed: [2], revision: 3 } });
+    const afterPick = await w.call("open", { token: w.token(second.link!) }, phone);
+    expect(afterPick.body).toMatchObject({ purpose: "check", revision: 3, proposed: [2] });
+    const secondImage = await w.call("image", { token: w.token(second.link!), n: 2 }, phone);
+    expect(secondImage.status).toBe(200);
+    expect(w.numberOf({ bytes: secondImage.bytes!, contentType: "image/jpeg" })).toBe(2);
+
+    expect(await w.call("answer", { token: w.token(second.link!), revision: 2, answer: "send" }, phone)).toMatchObject({ body: { state: "changed" } });
+    expect(w.consents).toEqual([]);
+    expect(await w.call("answer", { token: w.token(second.link!), revision: 3, answer: "send" }, phone)).toMatchObject({ status: 200, body: { state: "offered" } });
+    expect(w.consents).toEqual([[second.draftId, 3]]);
+
+    const r = await world();
+    await r.ready([1]);
+    expect(await r.access()).toEqual([[{ firstName: "Your match", state: "ready" }], [], []]);
+    await r.withdraw([r.ids[0]!]);
+    expect(await r.access()).toEqual([[{ firstName: "Your match", state: "taken_back" }], [], []]);
+    const again = await r.ask([1]);
+    expect(again.phase).toBe("asking");
+    expect((await r.access())[0]).toContainEqual({ firstName: "Your match", state: "asked" });
+    expect(await r.sharedWith()).toEqual([["member_recipient"], [], []]);
+    expect((await r.relay.asksFor(r.recipient, "slop")).map(a => a.count)).toEqual([1]);
+  }, T);
 });
