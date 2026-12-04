@@ -427,6 +427,17 @@ export const slopHooks = datingHooks;
 /**
  * Business domain hooks: seat capacity (businessSeatCapacity), job posts by text, and seat copy.
  */
+
+const gigRateLabel = (raw: string | undefined): string => {
+  const [unit, range] = (raw ?? "").split(":");
+  const [loRaw, hiRaw] = (range ?? "").split("-");
+  const lo = Number(loRaw), hi = Number(hiRaw ?? loRaw);
+  if (!unit || !Number.isSafeInteger(lo) || !Number.isSafeInteger(hi)) return "paid gig";
+  const money = (cents: number) => `$${(cents / 100).toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1")}`;
+  const amount = hi > lo ? `${money(lo)}-${money(hi)}` : money(lo);
+  return unit === "hourly" ? `${amount}/hr` : unit === "daily" ? `${amount}/day` : `${amount} fixed`;
+};
+
 export function businessHooks(): AppHooks {
   const seatOf = (o: HookOpp) => o.seat;
   return {
@@ -440,15 +451,17 @@ export function businessHooks(): AppHooks {
       if (isGigSeatId(seat.id)) {
         const seatTags = input.facets.filter(f => f.memberId === seat.id).flatMap(f => f.tags);
         const rateRaw = seatTags.find(t => t.startsWith("peon:gig_rate:"))?.slice("peon:gig_rate:".length);
-        const rateLabel = rateRaw ? rateRaw.replace(":", " ") : "paid gig";
+        const rateLabel = gigRateLabel(rateRaw);
         const areaRaw = seatTags.find(t => t.startsWith("peon:area:"))?.slice("peon:area:".length);
         const modeRaw = seatTags.find(t => t.startsWith("peon:mode:"))?.slice("peon:mode:".length);
         const where = areaRaw?.replace(/_/g, " ") ?? modeRaw ?? "local";
-        if (id !== seat.manager) return GIG_COPY.workerProbe(job.title, rateLabel, where);
+        const title = seat.title ?? job.title;
+        if (id !== seat.manager) return GIG_COPY.workerProbe(title, rateLabel, where);
         const cand = o.participants.find(p => p !== seat.manager)!;
         const marks = mustMarks(input, cand, job);
-        const skillsSummary = marks.length ? `Matching skills: ${marks.join(", ")}.` : "Matches your gig requirements.";
-        return GIG_COPY.posterProbe(job.title, skillsSummary);
+        const met = marks.filter(m => m.met).map(m => m.skill.replace(/_/g, " "));
+        const skillsSummary = met.length ? `Matching skills: ${met.join(", ")}.` : "Matches your gig requirements.";
+        return GIG_COPY.posterProbe(title, skillsSummary);
       }
       if (id !== seat.manager) return SEAT_COPY.candidateProbe(job);
       const cand = o.participants.find(p => p !== seat.manager)!;
