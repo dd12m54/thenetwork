@@ -56,6 +56,26 @@ describe("gig close command", () => {
     }
   });
 
+  test("a close text closes a gig whose window has already started", async () => {
+    const { w, gigs, last } = world();
+    await w.onboard("mgr");
+    await w.say("mgr", "need a mover in Brooklyn $50/hr");
+    await w.say("mgr", "yes");
+    expect(gigs).toHaveLength(1);
+    const HOUR = 60 * 60 * 1000;
+    const now = w.clock.now();
+    const windowStart = now + 3 * HOUR;
+    const seeded = w.net.applyGigPosting({ ...gigs[0]!, windowStart, windowEnd: now + 5 * HOUR, updatedAt: now }, "mgr");
+    expect(seeded.ok).toBe(true);
+    w.clock.set(windowStart + 30 * 60 * 1000);
+
+    await w.say("mgr", "close my mover gig");
+    expect(last()).toMatch(/Close your mover gig\?/);
+    await w.say("mgr", "yes");
+    expect(last()).toMatch(/^Closed gig: mover\./);
+    expect(gigs.at(-1)).toMatchObject({ title: "mover", status: "closed" });
+  });
+
   test("a close text with no open gig says there is nothing to close", async () => {
     const { w, gigs, last } = world();
     await w.onboard("mgr");
