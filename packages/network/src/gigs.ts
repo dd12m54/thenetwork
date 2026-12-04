@@ -120,11 +120,32 @@ const SKILL_HINTS: readonly [RegExp, string][] = [
 ];
 
 const START_GIG = /^\s*(?:post(?:ing)?\s+(?:a\s+)?(?:new\s+)?gig\b|new\s+gig\b|gig\s+post(?:ing)?\s*:|(?:need|looking\s+for|seeking)\s+(?:a|an|\d+)\s+(?:freelance\s+)?(?:photographer|videographer|mover|movers|bartender|tutor|designer|developer|handyman|dj|event\s+staff|assistant)\b|hiring\s+(?:a\s+)?freelance\b)/i;
-const CLOSE_GIG = /^\s*(?:close|take\s+down|remove|cancel)\s+(?:my|our|the)\s+(.*?)\bgig(?:\s+post(?:ing)?)?\b/i;
+// Only a direct close command counts: after the gig words the text may end, or carry a
+// please/thanks tail, but a refusal, condition or future tail ("please don't", "if nobody
+// replies", "tomorrow") is not a close said now.
+const CLOSE_GIG = /^\s*(?:close|take\s+down|remove|cancel)\s+(?:my|our|the)\s+(.*?)\bgig(?:\s+post(?:ing)?)?\b(?=\s*,?\s*(?:(?:please|thanks|thank\s+you)\b\s*)?[.!?]*\s*$)/i;
 
 export function isGigCommand(body: string): boolean {
   const t = body.replace(/[‘’]/g, "'");
   return START_GIG.test(t) || CLOSE_GIG.test(t);
+}
+
+/** The gig words a close command names ("close my mover gig" names "mover"; "close my gig" names none). */
+export function gigCloseTarget(body: string): string | undefined {
+  const t = body.replace(/[‘’]/g, "'");
+  const hit = CLOSE_GIG.exec(t);
+  return hit ? hit[1]!.trim() : undefined;
+}
+
+/** The one open gig a close target names, or the only open gig when the target names none. */
+export function pickGigToClose(target: string, open: readonly GigPosting[]): GigPosting | undefined {
+  const tokens = target.toLowerCase().split(/[^a-z0-9]+/).filter(tok => tok.length >= 2);
+  if (!tokens.length) return open.length === 1 ? open[0] : undefined;
+  const matches = open.filter(g => {
+    const titleTokens = new Set(g.title.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+    return tokens.every(tok => titleTokens.has(tok));
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function parseRateCents(text: string): { unit: GigRateUnitSlug; minCents: number; maxCents: number } | undefined {
@@ -318,6 +339,9 @@ export function gigFromFacts(intent: Intent, facets: readonly Facet[]): GigPosti
 export const GIG_COPY = {
   adultsOnly: "Gig posts are for adults (18+) only.",
   scamBlocked: "I can't post that gig because it matches a restricted or high-risk category.",
+  nothingToClose: "You have no open gig posts.",
+  whichToClose: (titles: string[]) => `Which gig should I close: ${titles.join(", ")}?`,
+  readBackClose: (title: string) => `Close your ${title} gig? No new people will be contacted for it. Reply yes or no.`,
   saved: (title: string) => `Posted gig: ${title}. An automatic check approves each intro before anyone hears about it. ${NEVER_ASKS}`,
   closed: (title: string) => `Closed gig: ${title}. No new people will be contacted for it.`,
   workerProbe: (title: string, rate: string, where: string) =>

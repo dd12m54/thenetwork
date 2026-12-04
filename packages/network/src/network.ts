@@ -201,7 +201,8 @@ import { HOLD, Trust, type TrustLevel, type TrustState } from "./trust.ts";
 import { appTagFacet, type AppHooks, type AppTag, type HookOpp } from "./apphooks.ts";
 import { confirmPosting, inboundMayCommand, postingDraftCurrent } from "../../core/src/generated/postingPolicy.ts";
 import { isPostingCommand, isSeatId, postingDetailsChanged, postingFromDraft, postingFromFacts, postingProblem, postingReplyQualified, postingRevision, postingsOf, POSTING_COPY, readPostingText, seatIdOf, seatOwnerOf, SEAT_COPY, type JobPosting, type PostingDraft } from "./jobs.ts";
-import { detectGigScam, GIG_COPY, gigProblem, isGigCommand, parseGigPosting, type GigPosting, type GigPostingDraft } from "./gigs.ts";
+import { detectGigScam, gigCloseTarget, gigFromFacts, GIG_COPY, gigProblem, isGigCommand, parseGigPosting, pickGigToClose, type GigPosting, type GigPostingDraft } from "./gigs.ts";
+import { GIG_INTENT } from "@thenetwork/engine/src/packs/business/schema.ts";
 import { gigSeatIdOf, isAnyBusinessSeatId } from "@thenetwork/engine/src/packs/business/seats.ts";
 import { hireSeatCurrent, readHireEvidence, type HireSeat } from "./peon-hire-dispatch.ts";
 import { inlineEngine, type EngineStep } from "./tick-engine.ts";
@@ -11940,6 +11941,15 @@ export class ConsentNetwork implements NetworkUnderTest {
     }
   }
 
+  /** The gig postings of this member as they stand in the snapshot. */
+  private storedGigs(ownerId: MemberId): GigPosting[] {
+    const snap = this.snapshotCached();
+    const facets = snap.facets.filter(f => f.memberId === ownerId);
+    return snap.intents
+      .filter(i => i.memberId === ownerId && i.details === GIG_INTENT)
+      .map(i => gigFromFacts(i, facets));
+  }
+
   /** A posting of this manager as it stands in the snapshot (an update keeps what it does not change). */
   private storedPosting(managerId: MemberId, postingId: string): JobPosting | undefined {
     const snap = this.snapshotCached();
@@ -12078,6 +12088,33 @@ export class ConsentNetwork implements NetworkUnderTest {
 
     if (!waiting && !isGigCommand(body)) return false;
 
+    const closeTarget = gigCloseTarget(body);
+    if (closeTarget !== undefined || (waiting?.close && !waiting.ready)) {
+      if (closeTarget === undefined && this.yesNoOf(body) === "no") {
+        clear();
+        return reply(POSTING_COPY.dropped);
+      }
+      const open = this.storedGigs(m.id).filter(g => g.status === "active");
+      if (!open.length) {
+        clear();
+        return reply(GIG_COPY.nothingToClose);
+      }
+      const pick = pickGigToClose(closeTarget ?? body, open);
+      if (!pick) {
+        const asks = (waiting?.asks ?? 0) + 1;
+        if (asks > 3) {
+          clear();
+          return reply(POSTING_COPY.dropped);
+        }
+        m.gigPosting = { close: true, closeReason: "closed", asks, ready: false };
+        m.awaiting = { kind: "gig_posting", at: this.now() };
+        return reply(GIG_COPY.whichToClose(open.map(g => g.title)));
+      }
+      m.gigPosting = { close: true, closeReason: "closed", id: pick.id, title: pick.title, asks: waiting?.asks ?? 0, ready: true };
+      m.awaiting = { kind: "gig_posting", at: this.now() };
+      return reply(GIG_COPY.readBackClose(pick.title));
+    }
+
     const why = this.managerProblem(m.id);
     if (why) {
       clear();
@@ -12094,6 +12131,13 @@ export class ConsentNetwork implements NetworkUnderTest {
       if (waiting.ready && yn === "yes") {
         clear();
         const now = this.now();
+        if (waiting.close) {
+          const gig = this.storedGigs(m.id).find(g => g.id === waiting.id && g.status === "active");
+          if (!gig) return reply(GIG_COPY.nothingToClose);
+          const r = this.applyGigPosting({ ...gig, status: "closed", closedReason: "closed", updatedAt: now }, m.id);
+          if (!r.ok) return reply(POSTING_COPY.notReady);
+          return reply(GIG_COPY.closed(gig.title));
+        }
         const gig: GigPosting = {
           id: waiting.id ?? `${m.id.replace(/[^A-Za-z0-9_.-]/g, "")}-gig-${now.toString(36)}`,
           ownerId: m.id,
