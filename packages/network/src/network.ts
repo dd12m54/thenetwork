@@ -202,8 +202,8 @@ import { appTagFacet, type AppHooks, type AppTag, type HookOpp } from "./apphook
 import { confirmPosting, inboundMayCommand, postingDraftCurrent } from "../../core/src/generated/postingPolicy.ts";
 import { isPostingCommand, isSeatId, postingDetailsChanged, postingFromDraft, postingFromFacts, postingProblem, postingReplyQualified, postingRevision, postingsOf, POSTING_COPY, readPostingText, seatIdOf, seatOwnerOf, SEAT_COPY, type JobPosting, type PostingDraft } from "./jobs.ts";
 import { detectGigScam, gigCloseTarget, gigFromFacts, GIG_COPY, gigProblem, isGigCommand, parseGigPosting, pickGigToClose, type GigPosting, type GigPostingDraft } from "./gigs.ts";
-import { GIG_INTENT } from "@thenetwork/engine/src/packs/business/schema.ts";
-import { gigSeatIdOf, isAnyBusinessSeatId } from "@thenetwork/engine/src/packs/business/seats.ts";
+import { GIG_INTENT, T } from "@thenetwork/engine/src/packs/business/schema.ts";
+import { gigSeatIdOf, isAnyBusinessSeatId, isGigSeatId } from "@thenetwork/engine/src/packs/business/seats.ts";
 import { hireSeatCurrent, readHireEvidence, type HireSeat } from "./peon-hire-dispatch.ts";
 import { inlineEngine, type EngineStep } from "./tick-engine.ts";
 import { checkInConcern, checkInReport, checkInSafetyChoice, directFeedbackAbsence, groupFeedbackAbsence, emergencyCheckInReportKind, reportKindOf, statesImmediateDanger, URGENT_REPORTS, type ReportKind, type SafetyReport } from "./reports.ts";
@@ -11941,13 +11941,16 @@ export class ConsentNetwork implements NetworkUnderTest {
     }
   }
 
-  /** The gig postings of this member as they stand in the snapshot. */
   private storedGigs(ownerId: MemberId): GigPosting[] {
     const snap = this.snapshotCached();
-    const facets = snap.facets.filter(f => f.memberId === ownerId);
+    const seats = new Set(snap.members.filter(x => seatOwnerOf(x) === ownerId && isGigSeatId(x.id)).map(x => x.id));
     return snap.intents
-      .filter(i => i.memberId === ownerId && i.details === GIG_INTENT)
-      .map(i => gigFromFacts(i, facets));
+      .filter(i => i.details === GIG_INTENT && (i.memberId === ownerId || seats.has(i.memberId)))
+      .map(i => {
+        const g = gigFromFacts(i, snap.facets.filter(f => f.memberId === i.memberId));
+        const openings = Number(snap.facets.find(f => f.id === `${i.memberId}:openings`)?.tags.find(t => t.startsWith(T.openings))?.slice(T.openings.length));
+        return { ...g, ownerId, ...(Number.isInteger(openings) && openings > 0 ? { slots: openings } : {}) };
+      });
   }
 
   /** A posting of this manager as it stands in the snapshot (an update keeps what it does not change). */
@@ -12108,11 +12111,27 @@ export class ConsentNetwork implements NetworkUnderTest {
         }
         m.gigPosting = { close: true, closeReason: "closed", asks, ready: false };
         m.awaiting = { kind: "gig_posting", at: this.now() };
-        return reply(GIG_COPY.whichToClose(open.map(g => g.title)));
+        return reply((waiting?.asks ?? 0) >= 1 ? GIG_COPY.whichToCloseRetry(open.map(g => g.title), body) : GIG_COPY.whichToClose(open.map(g => g.title)));
       }
       m.gigPosting = { close: true, closeReason: "closed", id: pick.id, title: pick.title, asks: waiting?.asks ?? 0, ready: true };
       m.awaiting = { kind: "gig_posting", at: this.now() };
       return reply(GIG_COPY.readBackClose(pick.title));
+    }
+
+    if (waiting?.close && waiting.ready && !isGigCommand(body)) {
+      const yn = this.yesNoOf(body);
+      if (yn === "yes") {
+        clear();
+        const gig = this.storedGigs(m.id).find(g => g.id === waiting.id && g.status === "active");
+        if (!gig) return reply(GIG_COPY.nothingToClose);
+        const r = this.applyGigPosting({ ...gig, status: "closed", closedReason: "closed", updatedAt: this.now() }, m.id);
+        if (!r.ok) return reply(POSTING_COPY.notReady);
+        return reply(GIG_COPY.closed(gig.title));
+      }
+      if (yn === "no") {
+        clear();
+        return reply(POSTING_COPY.dropped);
+      }
     }
 
     const why = this.managerProblem(m.id);
@@ -12131,13 +12150,6 @@ export class ConsentNetwork implements NetworkUnderTest {
       if (waiting.ready && yn === "yes") {
         clear();
         const now = this.now();
-        if (waiting.close) {
-          const gig = this.storedGigs(m.id).find(g => g.id === waiting.id && g.status === "active");
-          if (!gig) return reply(GIG_COPY.nothingToClose);
-          const r = this.applyGigPosting({ ...gig, status: "closed", closedReason: "closed", updatedAt: now }, m.id);
-          if (!r.ok) return reply(POSTING_COPY.notReady);
-          return reply(GIG_COPY.closed(gig.title));
-        }
         const gig: GigPosting = {
           id: waiting.id ?? `${m.id.replace(/[^A-Za-z0-9_.-]/g, "")}-gig-${now.toString(36)}`,
           ownerId: m.id,

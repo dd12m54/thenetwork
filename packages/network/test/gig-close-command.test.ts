@@ -1,7 +1,8 @@
 // A gig poster who texts a close command closes the gig: the read-back names the gig, the yes
 // saves it closed, and no new people are contacted for it (spec/peonGig.md, gig lifecycle).
 import { describe, expect, test } from "vitest";
-import { gigFacts, isGigCommand, type GigPosting } from "../src/gigs.ts";
+import { businessSeats } from "@thenetwork/engine";
+import { gigFacts, isGigCommand, pickGigToClose, type GigPosting } from "../src/gigs.ts";
 import { Mini } from "./mini.ts";
 
 const person = (id: string, name: string) => ({
@@ -71,6 +72,70 @@ describe("gig close command", () => {
 
     await w.say("mgr", "close my mover gig");
     expect(last()).toMatch(/Close your mover gig\?/);
+    await w.say("mgr", "yes");
+    expect(last()).toMatch(/^Closed gig: mover\./);
+    expect(gigs.at(-1)).toMatchObject({ title: "mover", status: "closed" });
+  });
+
+  test("the pick needs every named word and refuses an unnamed pick among several gigs", () => {
+    const gig = (title: string) => ({ title }) as GigPosting;
+    const mover = gig("mover"), bartender = gig("bartender"), moverHelper = gig("mover helper");
+    expect(pickGigToClose("", [mover])).toBe(mover);
+    expect(pickGigToClose("", [mover, bartender])).toBeUndefined();
+    expect(pickGigToClose("mover", [mover, moverHelper])).toBeUndefined();
+    expect(pickGigToClose("the mover one", [mover, bartender])).toBe(mover);
+    expect(pickGigToClose("bartender", [mover])).toBeUndefined();
+  });
+
+  test("with several open gigs the close asks which one and closes only the named gig", async () => {
+    const { w, gigs, last } = world();
+    await w.onboard("mgr");
+    await w.say("mgr", "need a mover in Brooklyn $50/hr");
+    await w.say("mgr", "yes");
+    await w.say("mgr", "need a bartender in Brooklyn $40/hr");
+    await w.say("mgr", "yes");
+    expect(gigs.filter(g => g.status === "active")).toHaveLength(2);
+
+    await w.say("mgr", "close my gig");
+    expect(last()).toMatch(/Which gig should I close:/);
+    await w.say("mgr", "the mover one");
+    expect(last()).toMatch(/Close your mover gig\?/);
+    await w.say("mgr", "yes");
+    expect(last()).toMatch(/^Closed gig: mover\./);
+    expect(gigs.at(-1)).toMatchObject({ title: "mover", status: "closed" });
+    expect(gigs.filter(g => g.title === "bartender").at(-1)).toMatchObject({ status: "active" });
+  });
+
+  test("a close text finds the gig in the seat form the service snapshot holds", async () => {
+    const { w, gigs, last } = world();
+    await w.onboard("mgr");
+    await w.say("mgr", "need a mover in Brooklyn $50/hr");
+    await w.say("mgr", "yes");
+    expect(gigs).toHaveLength(1);
+    const snap = businessSeats({ members: w.members, facets: w.facets, intents: w.intents, presence: w.presence, edges: w.edges });
+    w.members.splice(0, w.members.length, ...snap.members);
+    w.facets.splice(0, w.facets.length, ...snap.facets);
+    w.intents.splice(0, w.intents.length, ...snap.intents);
+    w.presence.splice(0, w.presence.length, ...snap.presence);
+    w.edges.splice(0, w.edges.length, ...snap.edges);
+    expect(w.intents.some(i => i.memberId.startsWith("gig:"))).toBe(true);
+
+    await w.say("mgr", "close my mover gig");
+    expect(last()).toMatch(/Close your mover gig\?/);
+    await w.say("mgr", "yes");
+    expect(last()).toMatch(/^Closed gig: mover\./);
+    expect(gigs.at(-1)).toMatchObject({ title: "mover", status: "closed" });
+  });
+
+  test("the confirmed close works after the poster may no longer open a gig", async () => {
+    const { w, gigs, last } = world();
+    await w.onboard("mgr");
+    await w.say("mgr", "need a mover in Brooklyn $50/hr");
+    await w.say("mgr", "yes");
+    await w.say("mgr", "close my mover gig");
+    expect(last()).toMatch(/Close your mover gig\?/);
+    const rec = w.members.find(m => m.id === "mgr") as unknown as { prefs: { categoriesOptIn: string[] } };
+    rec.prefs.categoriesOptIn = rec.prefs.categoriesOptIn.filter(c => c !== "professional");
     await w.say("mgr", "yes");
     expect(last()).toMatch(/^Closed gig: mover\./);
     expect(gigs.at(-1)).toMatchObject({ title: "mover", status: "closed" });
