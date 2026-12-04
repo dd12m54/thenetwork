@@ -93,6 +93,7 @@ version is in `.nvmrc`. `pnpm run check` also needs Dafny 4.11 for its proofs.
 npm install --global corepack@0.35.0
 corepack enable pnpm
 pnpm install --frozen-lockfile
+pnpm eliza            # build the pinned Eliza v4 checkout and link .eliza
 pnpm run spec:setup    # install the pinned Vibestack toolchain
 pnpm run gen
 cp .env.example .env   # never commit .env
