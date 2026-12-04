@@ -92,6 +92,7 @@ describe("gig close command", () => {
     await w.onboard("mgr");
     await w.say("mgr", "need a mover in Brooklyn $50/hr");
     await w.say("mgr", "yes");
+    w.clock.advance(60_000);
     await w.say("mgr", "need a bartender in Brooklyn $40/hr");
     await w.say("mgr", "yes");
     expect(gigs.filter(g => g.status === "active")).toHaveLength(2);
