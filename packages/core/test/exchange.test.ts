@@ -57,6 +57,14 @@ describe("Local Exchange contraband, childcare & rideshare safe boundaries", () 
   test("blocks weapons, controlled substances, counterfeit/stolen items, live animal sales, and payment scams", () => {
     expect(checkExchangeContraband("Selling a Glock 19 with ammo").reasons).toContain("weapons_firearms");
     expect(checkExchangeContraband("Selling weed and edibles in Williamsburg").reasons).toContain("controlled_substances");
+    expect(checkExchangeContraband("Ozempic for sale $200").reasons).toContain("prescription_medical");
+    expect(checkExchangeContraband("Insulin for sale $80").reasons).toContain("prescription_medical");
+    expect(checkExchangeContraband("Antibiotics for sale $40").reasons).toContain("prescription_medical");
+    expect(checkExchangeContraband("Insulin pens for sale $80").reasons).toContain("prescription_medical");
+    expect(checkExchangeContraband("Selling prescription meds $50").reasons).toContain("prescription_medical");
+    expect(checkExchangeContraband("Insulin pump for sale $150").ok).toBe(true);
+    expect(checkExchangeContraband("Ozempic cookbook for sale $20").ok).toBe(true);
+    expect(checkExchangeContraband("Antibiotic ointment for sale $10").ok).toBe(true);
     expect(checkExchangeContraband("Weed for sale $50").reasons).toContain("controlled_substances");
     expect(checkExchangeContraband("Cannabis for sale $50").reasons).toContain("controlled_substances");
     expect(checkExchangeContraband("Marijuana for sale $50").reasons).toContain("controlled_substances");
