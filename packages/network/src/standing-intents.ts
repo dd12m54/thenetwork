@@ -41,7 +41,9 @@ export type AgentStandingResult =
 const CHANGE_VERBS = { pause: "PauseIntent", close: "CloseIntent", resume: "ResumeIntent", keep: "KeepIntent" } as const;
 
 export function standingIntentCommand(text: string): StandingIntentCommand | undefined {
-  const body = text.trim().replace(/[‘’ʼ`´]/g, "'").replace(/\s+/g, " ");
+  const body = text.trim().replace(/[‘’ʼ`´]/g, "'").replace(/\s+/g, " ")
+    .replace(/^please[, ]+/i, "")
+    .replace(/[, ]+(?:please|(?:thanks|thank you)(?: (?:so much|very much|a lot))?)([.!?]?)$/i, "$1");
   const list = /^(?:list|show) (?:my )?(?:standing )?intents(?: (?:page )?([1-9]\d{0,2}))?[.!?]?$/i.exec(body);
   if (list) return { kind: "ListIntents", page: Number(list[1] ?? "1") };
   if (/^(?:what am i looking for|what'?s active)[.!?]?$/i.test(body)) return { kind: "ListIntents", page: 1 };
