@@ -2970,7 +2970,7 @@ export function parseProbeReply(
   return neg.size || pos.size ? { ...unclear, why: "slot", ...(refusedKeys.length ? { refusedKeys } : {}) } : unclear;
 }
 
-const AVAILABILITY_EXCLUSION = new RegExp(String.raw`\b(?:(${NAMED_EXCLUSION_RANGE} )but|${NAMED_EXCLUSION_PHRASES})\s+`, "g");
+const AVAILABILITY_EXCLUSION = new RegExp(String.raw`\b(?:((?:${NAMED_EXCLUSION_RANGE}|(?:any|every|each|all) (?:weekdays?|weekends?|weeknights?)|weekdays|weekends|weeknights) )but|${NAMED_EXCLUSION_PHRASES})\s+`, "g");
 const AVAILABILITY_TIME = new RegExp(`^(?:on\\s+)?(?:${DAY_WORDS.map(([re]) => re.source).join("|")}|\\b(?:weekdays?|weekends?|weeknights?|mornings?|afternoons?|lunch|evenings?|nights?|after work)\\b)`);
 
 /**
