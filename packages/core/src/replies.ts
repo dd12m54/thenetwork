@@ -671,6 +671,7 @@ const RECEIVING_MENTION = new RegExp(`\\b${STOP_RECEIVING}\\b`);
 const DIRECT_RECEIVING = `${BOUNDED_LEAD}${RECEIVING_REQUEST}`;
 const CLOCK_RECEIVING = new RegExp(`^${DIRECT_RECEIVING} (?:after|before) ${BOUNDED_TIME}\\b`);
 const TEMPORARY_RECEIVING = new RegExp(`^(?:${DIRECT_RECEIVING} ${SCOPED_WINDOW}|${SCOPED_WINDOW} ${DIRECT_RECEIVING})(?: ${BOUNDED_COURTESY_WORD})*$`);
+// network-372 plan comparison: comment only, no behavior change.
 const AMBIGUOUS_RECEIVING_CLOCK = new RegExp(`^${DIRECT_RECEIVING} (?:after|before) (?:[01]?\\d|2[0-3])(?: ${BOUNDED_COURTESY_WORD})*$`);
 
 const UNBOUNDED_RECEIVING = new RegExp(`^${DIRECT_RECEIVING}$`);
