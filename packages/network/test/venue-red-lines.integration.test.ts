@@ -357,8 +357,8 @@ describe("Track B safety, red lines, multi-city extraction, and external bridge"
       "I have an allergy to wheat",
       "allergic to milk",
       "allergic to wheat",
-      "no other food allergies, just an allergy to milk",
-      "no other food allergies, just a wheat allergy",
+      "No food allergies except a milk allergy",
+      "no allergies except wheat allergy",
     ]) {
       const mini = new Mini([
         { id: "m1", name: "Alex", age: 29, area: "West Village", interests: ["coffee"] },
