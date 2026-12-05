@@ -1,3 +1,4 @@
+// n387 control: comment-only change for CI comparison.
 import { coordinatedStopClause, matchesSpokenAppDomain, refusalStopsLine, sharedLineStopStatementStops, stopWordAllowsCourtesy, textRefusalStops, type StopConjunct } from "./generated/carrierConsent.ts";
 import { participationWithdrawalReading } from "./generated/probeReply.ts";
 
