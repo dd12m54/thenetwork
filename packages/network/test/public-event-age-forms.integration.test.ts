@@ -172,4 +172,8 @@ test("listedEventMinimumAge reads must-be-at-least minimum ages without a to-ent
   expect(listedEventMinimumAge({ title: "Must be at least 50% full", tags: ["market"] })).toBe(0);
   expect(listedEventMinimumAge({ title: "Must be at least 21 years of experience", tags: ["work"] })).toBe(0);
   expect(listedEventMinimumAge({ title: "Must be at least 21 days old", tags: ["market"] })).toBe(0);
+  // Bare counts with group-size subjects are not ages.
+  expect(listedEventMinimumAge({ title: "Trivia Night", tags: ["games", "Your team must be at least 4"] })).toBe(0);
+  expect(listedEventMinimumAge({ title: "Birthday Social", tags: ["social", "Party must be at least 8"] })).toBe(0);
+  expect(listedEventMinimumAge({ title: "Pickup Game", tags: ["sports", "Must be at least 5 players"] })).toBe(0);
 });
