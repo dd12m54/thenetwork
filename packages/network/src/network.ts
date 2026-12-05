@@ -14414,3 +14414,4 @@ function detailOf(p: Proposal): string {
 }
 
 export type { WorldSnapshot };
+
