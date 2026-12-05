@@ -348,6 +348,12 @@ describe("Pass 3 Wave 2: Natural-language scheduling, counter-proposal relay, 3-
       .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu"]);
     expect(availabilityTags("weekends but Sunday", START, CITY_TZ.sf))
       .toEqual(["morning:Sat", "afternoon:Sat", "evening:Sat"]);
+    expect(availabilityTags("weekday but Tuesday", START, CITY_TZ.sf))
+      .toEqual(["evening:Mon", "evening:Wed", "evening:Thu", "evening:Fri"]);
+    expect(availabilityTags("weeknight but Friday", START, CITY_TZ.sf))
+      .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu"]);
+    expect(availabilityTags("weekend but Sunday", START, CITY_TZ.sf))
+      .toEqual(["morning:Sat", "afternoon:Sat", "evening:Sat"]);
     expect(availabilityTags("weekdays but I'm busy", START, CITY_TZ.sf))
       .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu", "evening:Fri"]);
   });
