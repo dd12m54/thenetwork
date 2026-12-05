@@ -340,6 +340,16 @@ describe("Pass 3 Wave 2: Natural-language scheduling, counter-proposal relay, 3-
     expect(availabilityTags("evenings work except Friday", START, CITY_TZ.sf))
       .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu"]);
     expect(availabilityTags("any morning, not weekdays", START, CITY_TZ.sf)).toEqual([]);
+    expect(availabilityTags("weekdays but Tuesday", START, CITY_TZ.sf))
+      .toEqual(["evening:Mon", "evening:Wed", "evening:Thu", "evening:Fri"]);
+    expect(availabilityTags("any weekday but Friday", START, CITY_TZ.sf))
+      .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu"]);
+    expect(availabilityTags("weeknights but Friday", START, CITY_TZ.sf))
+      .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu"]);
+    expect(availabilityTags("weekends but Sunday", START, CITY_TZ.sf))
+      .toEqual(["morning:Sat", "afternoon:Sat", "evening:Sat"]);
+    expect(availabilityTags("weekdays but I'm busy", START, CITY_TZ.sf))
+      .toEqual(["evening:Mon", "evening:Tue", "evening:Wed", "evening:Thu", "evening:Fri"]);
   });
 
   test("1-round asymmetric counter-proposal relays partner slot once and never loops", async () => {
