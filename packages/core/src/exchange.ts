@@ -220,6 +220,7 @@ export interface ContrabandCheckResult {
   readonly reasons: readonly string[];
 }
 
+// network-384 control: comment only, no behavior change
 const CONTRABAND_RULES: readonly [string, RegExp][] = [
   ["weapons_firearms", /\b(?:firearms?|handguns?|pistols?|rifles?|shotguns?|ammo|ammunition|ghost\s+gun|switchblade|brass\s+knuckles|taser|silencer|ar[- ]?15|glock)\b/i],
   ["controlled_substances", /\b(?:cocaine|heroin|fentanyl|meth(?:amphetamine)?|mdma|molly|ecstasy|ketamine|lsd|shrooms|psilocybin|xanax|adderall|oxycodone|percocet|opioids?|vape\s+carts?\s+for\s+sale|buy\s+weed|sell(?:ing)?\s+(?:weed|cannabis|edibles|thc|pills))\b/i],
