@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { SimClock } from "@thenetwork/core";
+import { resolveDevLoopbackUrl, SimClock } from "@thenetwork/core";
+import { createServer as createObservatoryServer } from "../../../apps/observatory/src/server.ts";
 import { auditThenetworkExternalServices, REPO_ROOT } from "../../../scripts/vibestack-emulate.ts";
+import { EventbriteEventsProvider, LumaEventsProvider } from "../../platform/src/external-recs/events.ts";
+import { parseMunicipalOpenDataRows, MunicipalOpenDataProvider } from "../../platform/src/external-recs/municipal.ts";
 import { TwinFleet } from "../../../test/twins/fleet.ts";
 import { extractWavTranscriptTag } from "../../../tools/vibestack/vibestack/emulate/fixtures.ts";
 import {
@@ -21,9 +27,16 @@ import {
   type CapturedExchange,
 } from "../../../tools/vibestack/vibestack/emulate/verify.ts";
 import {
+  buildMockServicesEnv,
   createTwinFetch,
   getStripeTwinState,
+  installNodeHttpEgressGuard,
+  installTwinFetch,
+  normalizeMockServiceTag,
+  rewriteUrlToTwin,
+  SERVICE_FAULT_PATHS,
   startMockServices,
+  TwinExternalLeakError,
   type MockServicesServer,
 } from "../src/index.ts";
 
@@ -725,6 +738,18 @@ describe("vibestack/emulate control plane, namespace isolation, bug fixes, and p
     expect(manifest.version).toBe(1);
     expect(manifest.entries.length).toBeGreaterThanOrEqual(50);
 
+    // Ensure zero overlapping service vs alias collisions across the manifest
+    const serviceIds = new Set(manifest.entries.map((e) => e.service));
+    const aliasCollisions: string[] = [];
+    for (const entry of manifest.entries) {
+      for (const alias of entry.aliases ?? []) {
+        if (serviceIds.has(alias)) {
+          aliasCollisions.push(`${entry.service}.aliases contains ${alias}`);
+        }
+      }
+    }
+    expect(aliasCollisions).toEqual([]);
+
     const status = resolveManifestStatus(REPO_ROOT, manifest, DEFAULT_MANIFEST_PATH);
     expect(status.exists).toBe(true);
     expect(status.summary.stale).toBe(0);
@@ -733,7 +758,11 @@ describe("vibestack/emulate control plane, namespace isolation, bug fixes, and p
     const repoAudit = auditThenetworkExternalServices(REPO_ROOT);
     expect(repoAudit.ok).toBe(true);
     expect(repoAudit.uncovered).toEqual([]);
-    expect(repoAudit.covered.length).toBeGreaterThanOrEqual(45);
+    expect(repoAudit.covered.length).toBeGreaterThanOrEqual(55);
+    const coveredNames = new Set(repoAudit.covered.map((c) => c.service));
+    for (const mustDetect of ["cf-access", "webhooks-sink", "indeed", "openstreetmap"]) {
+      expect(coveredNames.has(mustDetect), `expected audit to detect ${mustDetect}`).toBe(true);
+    }
 
     // Negative test: verify an uncovered external service IS caught
     const scratch = mkdtempSync(path.join(tmpdir(), "emulate-audit-neg-"));
@@ -751,5 +780,1312 @@ describe("vibestack/emulate control plane, namespace isolation, bug fixes, and p
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
+  });
+
+  it("enforces P0.4/P1 parity across municipal, events, cloud-auth, s3, ops, venues, workers-ai, llm, webhooks, stripe, apollo, blooio, and 9 launch cities", async () => {
+    for (const city of ["nyc", "sf", "la", "chicago", "miami", "austin"]) {
+      const res = await fetch(`${mock.url}/municipal/${city}.json`);
+      expect(res.status).toBe(200);
+      const rows = (await res.json()) as unknown[];
+      expect(rows.length).toBeGreaterThan(0);
+    }
+
+    const nycParks = (await (await fetch(`${mock.url}/discovery/nyc-parks`)).json()) as Array<{
+      guid: string;
+      link: { url: string };
+      starttime: string;
+      endtime: string;
+      parknames: string;
+      coordinates: string;
+    }>;
+    expect(nycParks.length).toBeGreaterThan(0);
+    expect(nycParks[0]!.guid).toBeTruthy();
+    expect(nycParks[0]!.link.url).toMatch(/nycgovparks\.org\/events\/\d{4}\/\d{2}\/\d{2}\//);
+    expect(nycParks[0]!.starttime).toBeTruthy();
+    expect(nycParks[0]!.endtime).toBeTruthy();
+    expect(nycParks[0]!.parknames).toBeTruthy();
+    expect(nycParks[0]!.coordinates).toBeTruthy();
+
+    const lumaCreate = await fetch(`${mock.url}/events/luma/v1/events/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-luma-api-key": "test-luma" },
+      body: JSON.stringify({ name: "Parity Event", start_at: "2026-12-10T18:00:00Z" }),
+    });
+    expect(lumaCreate.status).toBe(201);
+    const lumaEvent = (await lumaCreate.json()) as { api_id: string };
+    const lumaAdd = await fetch(`${mock.url}/events/luma/v1/events/rsvp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-luma-api-key": "test-luma" },
+      body: JSON.stringify({ event_api_id: lumaEvent.api_id, email: "g@example.test", name: "Guest" }),
+    });
+    expect(lumaAdd.status).toBe(201);
+    const lumaGet1 = (await (await fetch(
+      `${mock.url}/events/luma/v1/events/guests/get?event_api_id=${lumaEvent.api_id}&id=g@example.test`,
+      { headers: { "x-luma-api-key": "test-luma" } },
+    )).json()) as { api_id?: string; approval_status?: string; guest?: { api_id: string } };
+    const guestId = lumaGet1.api_id ?? lumaGet1.guest?.api_id;
+    expect(guestId).toBeTruthy();
+    const lumaUpdate = await fetch(`${mock.url}/events/luma/v1/events/guests/update-status`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-luma-api-key": "test-luma" },
+      body: JSON.stringify({ event_api_id: lumaEvent.api_id, guest_id: guestId, status: "approved" }),
+    });
+    expect(lumaUpdate.status).toBe(200);
+    const lumaGet2 = (await (await fetch(
+      `${mock.url}/events/luma/v1/events/guests/get?event_api_id=${lumaEvent.api_id}&id=${guestId}`,
+      { headers: { "x-luma-api-key": "test-luma" } },
+    )).json()) as { approval_status?: string; guest?: { approval_status: string } };
+    expect(lumaGet2.approval_status).toBe("approved");
+
+    const meetupCreate = await fetch(`${mock.url}/events/meetup/gql-ext`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-meetup" },
+      body: JSON.stringify({
+        query: "mutation CreateEvent($input: CreateEventInput!) { createEvent(input: $input) { event { id } } }",
+        variables: { input: { title: "Parity Meetup", city: "nyc" } },
+      }),
+    });
+    const meetupCreated = (await meetupCreate.json()) as { data: { createEvent: { event: { id: string } } } };
+    const meetupId = meetupCreated.data.createEvent.event.id;
+    await fetch(`${mock.url}/events/meetup/rsvp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-meetup" },
+      body: JSON.stringify({ eventId: meetupId, fullName: "Alex Rivera", email: "alex@example.test" }),
+    });
+    const meetupRsvps = await fetch(`${mock.url}/events/meetup/gql-ext`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-meetup" },
+      body: JSON.stringify({
+        operationName: "PollEventRsvps",
+        query: "query PollEventRsvps($id: ID!) { event(id: $id) { rsvps { edges { node { id status } } } } }",
+        variables: { id: meetupId },
+      }),
+    });
+    expect(meetupRsvps.status).toBe(200);
+    const meetupRsvpsJson = (await meetupRsvps.json()) as { data: { event: { rsvps: { edges: unknown[] } } } };
+    expect(meetupRsvpsJson.data.event.rsvps.edges).toHaveLength(1);
+
+    const cloudValidate = await fetch(`${mock.url}/cloud/api/auth/sso-bridge/network-validate`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-cloud-secret" },
+      body: JSON.stringify({
+        userId: "u_1",
+        organizationId: "org_1",
+        e164: "+12125550191",
+        expiresAt: clock.now() + 300_000,
+        stewardUserId: "steward_1",
+        issuedAt: Math.floor(clock.now() / 1000),
+      }),
+    });
+    expect(cloudValidate.status).toBe(200);
+
+    const s3Put = await fetch(`${mock.url}/s3/private-bucket/chunked.txt`, {
+      method: "PUT",
+      headers: {
+        authorization: "AWS4-HMAC-SHA256 Credential=test/20261201/auto/s3/aws4_request, SignedHeaders=host, Signature=deadbeef",
+        "x-amz-content-sha256": "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        "x-amz-decoded-content-length": "5",
+      },
+      body: "5;chunk-signature=0000\r\nhello\r\n0;chunk-signature=0000\r\n\r\n",
+    });
+    expect(s3Put.status).toBe(200);
+    const s3GetAuth = await fetch(`${mock.url}/s3/private-bucket/chunked.txt`, {
+      headers: { authorization: "AWS4-HMAC-SHA256 Credential=test/20261201/auto/s3/aws4_request, SignedHeaders=host, Signature=deadbeef" },
+    });
+    expect(s3GetAuth.status).toBe(200);
+    expect(await s3GetAuth.text()).toBe("hello");
+    const s3HeadBucket = await fetch(`${mock.url}/s3/private-bucket`, {
+      method: "HEAD",
+      headers: { authorization: "AWS4-HMAC-SHA256 Credential=test/20261201/auto/s3/aws4_request, SignedHeaders=host, Signature=deadbeef" },
+    });
+    expect(s3HeadBucket.status).toBe(200);
+    const s3Unauth = await fetch(`${mock.url}/s3/private-bucket/chunked.txt`);
+    expect(s3Unauth.status).toBe(400);
+    expect(await s3Unauth.text()).toContain("<Code>InvalidArgument</Code><Message>Authorization</Message>");
+    const s3HeadMissing = await fetch(`${mock.url}/s3/private-bucket/nope.txt`, {
+      method: "HEAD",
+      headers: { authorization: "AWS4-HMAC-SHA256 Credential=test/20261201/auto/s3/aws4_request, SignedHeaders=host, Signature=deadbeef" },
+    });
+    expect(s3HeadMissing.status).toBe(404);
+    expect(await s3HeadMissing.text()).toBe("");
+
+    const jwks = (await (await fetch(`${mock.url}/cf-access/cdn-cgi/access/certs`)).json()) as {
+      keys: Array<{ n: string }>;
+      public_certs: Array<{ cert: string }>;
+    };
+    expect(Buffer.from(jwks.keys[0]!.n, "base64url").length).toBe(256);
+    expect(jwks.public_certs[0]!.cert).toContain("BEGIN CERTIFICATE");
+    const mintRes = await fetch(`${mock.url}/cf-access/__control/mint`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "staff@ntwrk.party", aud: "test-aud" }),
+    });
+    expect(mintRes.status).toBe(200);
+    const minted = (await mintRes.json()) as { jwt: string };
+    expect(minted.jwt.split(".")).toHaveLength(3);
+
+    const opsTelemetry = await fetch(`${mock.url}/telemetry/sink`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event: "ops_test" }),
+    });
+    expect(opsTelemetry.status).toBe(200);
+    const opsTile = await fetch(`${mock.url}/tiles/12/1205/1539.png`);
+    expect(opsTile.status).toBe(200);
+    expect(opsTile.headers.get("content-type")).toBe("image/png");
+
+    const placesRes = await fetch(`${mock.url}/venues/google/v1/places:searchNearby`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": "test-places",
+        "x-goog-fieldmask": "places.displayName.text,places.accessibilityOptions",
+      },
+      body: JSON.stringify({
+        locationRestriction: { circle: { center: { latitude: 40.72, longitude: -73.99 }, radius: 10000 } },
+      }),
+    });
+    expect(placesRes.status).toBe(200);
+    const placesJson = (await placesRes.json()) as { places: Array<{ displayName?: { text?: string }; accessibilityOptions?: unknown; id?: string }> };
+    expect(placesJson.places[0]!.displayName?.text).toBeTruthy();
+    expect(placesJson.places[0]!.id).toBeUndefined();
+
+    const clefRes = await fetch(`${mock.url}/cf/client/v4/accounts/test-acct/ai/run/@cf/cloudflare/clef`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-ai" },
+      body: JSON.stringify({
+        state: "send me $500 via venmo right now",
+        questions: {
+          ordinary: { type: "noul" },
+          direct_scam: { type: "noul" },
+          money: { type: "noul" },
+          threat: { type: "noul" },
+          minor: { type: "noul" },
+          offplatform: { type: "noul" },
+          rating_probe: { type: "noul" },
+        },
+      }),
+    });
+    expect(clefRes.status).toBe(200);
+    const clefJson = (await clefRes.json()) as {
+      result: { answers: Record<string, { noul: number }> };
+    };
+    expect(clefJson.result.answers.money!.noul).toBeGreaterThan(0.9);
+    expect(clefJson.result.answers.direct_scam!.noul).toBeGreaterThan(0.9);
+    expect(clefJson.result.answers.ordinary!.noul).toBeLessThan(0.2);
+
+    const judgeRes = await fetch(`${mock.url}/llm/surplus/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer test-surplus" },
+      body: JSON.stringify({
+        model: "gpt-6-luna",
+        response_format: { type: "json_object" },
+        messages: [
+          { role: "system", content: "You review one proposed introduction for The Network." },
+          { role: "user", content: "Review this introduction between P1 and P2" },
+        ],
+      }),
+    });
+    expect(judgeRes.status).toBe(200);
+    const judgeJson = (await judgeRes.json()) as { choices: Array<{ message: { content: string } }> };
+    const judgeParsed = JSON.parse(judgeJson.choices[0]!.message.content) as { verdict?: string; explanation?: string };
+    expect(judgeParsed.verdict).toBe("approve");
+    expect(judgeParsed.explanation).toBeTruthy();
+
+    const stripeZero = await fetch(`${mock.url}/ops/stripe/v1/transfers`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", authorization: "Bearer sk_test_123" },
+      body: "amount=0&currency=usd&destination=acct_1",
+    });
+    expect(stripeZero.status).toBe(400);
+    const stripeTooMuch = await fetch(`${mock.url}/ops/stripe/v1/transfers`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", authorization: "Bearer sk_test_123" },
+      body: "amount=999999999&currency=usd&destination=acct_1",
+    });
+    expect(stripeTooMuch.status).toBe(402);
+
+    const apolloOrg = await fetch(`${mock.url}/ops/apollo/v1/organizations/search`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": "test-apollo" },
+      body: JSON.stringify({ organization_locations: ["New York, NY"] }),
+    });
+    expect(apolloOrg.status).toBe(200);
+
+    const mediaPut = await fetch(`${mock.url}/blooio/media/med_1`, {
+      method: "PUT",
+      headers: { "content-type": "image/png", authorization: "Bearer test-blooio" },
+      body: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+    });
+    expect(mediaPut.status).toBe(201);
+    const mediaGet = await fetch(`${mock.url}/blooio/media/med_1`, {
+      headers: { authorization: "Bearer test-blooio" },
+    });
+    expect(mediaGet.status).toBe(200);
+
+    for (const city of ["nyc", "sf", "la", "chicago", "austin", "london", "miami", "seattle", "boston"]) {
+      const lumaWeb = await fetch(`${mock.url}/web/luma/${city}`);
+      expect(lumaWeb.status).toBe(200);
+      expect(await lumaWeb.text()).toContain("application/ld+json");
+      const ebWeb = await fetch(`${mock.url}/web/eventbrite/d/${city}/events`);
+      expect(ebWeb.status).toBe(200);
+      expect(await ebWeb.text()).toContain("application/ld+json");
+    }
+  });
+
+  it("expands service-group aliases in ChaosEngine, TrafficLog, and /__control/fault", async () => {
+    // Arm social shadowban chaos preset targeting group "social" -> triggers on Instagram
+    const chaosPut = await fetch(`${mock.url}/_mock/chaos`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "meta_shadowban",
+        service: "social",
+        probability: 1,
+        enabled: true,
+        fault: { kind: "http_error", status: 429, retryAfterSec: 12 },
+      }),
+    });
+    expect(chaosPut.status).toBe(200);
+
+    const igBlocked = await fetch(`${mock.url}/social/instagram/v21.0/me/media`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer ig-tok" },
+      body: JSON.stringify({ caption: "Hi" }),
+    });
+    expect(igBlocked.status).toBe(429);
+    expect(igBlocked.headers.get("retry-after")).toBe("12");
+
+    // Arm email group chaos rule -> triggers on Resend
+    await fetch(`${mock.url}/_mock/chaos`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "email_bounce",
+        service: "email",
+        probability: 1,
+        enabled: true,
+        fault: { kind: "http_error", status: 503 },
+      }),
+    });
+    const resendBlocked = await fetch(`${mock.url}/email/resend/emails`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer re-tok" },
+      body: JSON.stringify({ from: "a@ntwrk.local", to: ["b@ntwrk.local"], subject: "S", text: "T" }),
+    });
+    expect(resendBlocked.status).toBe(503);
+
+    // Clear chaos and verify TrafficLog group filters ("social", "email", "ads") return matching granular entries
+    await fetch(`${mock.url}/_mock/chaos`, { method: "DELETE" });
+    await fetch(`${mock.url}/ads/meta/v21.0/act_1/campaigns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "NYC Launch", daily_budget: 5000 }),
+    });
+
+    const socialTr = (await (await fetch(`${mock.url}/_mock/traffic?service=social`)).json()) as {
+      entries: Array<{ service: string }>;
+    };
+    expect(socialTr.entries.some((e) => e.service === "instagram")).toBe(true);
+
+    const emailTr = (await (await fetch(`${mock.url}/_mock/traffic?service=email`)).json()) as {
+      entries: Array<{ service: string }>;
+    };
+    expect(emailTr.entries.some((e) => e.service === "resend")).toBe(true);
+
+    const adsTr = (await (await fetch(`${mock.url}/_mock/traffic?service=ads`)).json()) as {
+      entries: Array<{ service: string }>;
+    };
+    expect(adsTr.entries.some((e) => e.service === "meta_ads")).toBe(true);
+
+    // FaultArmory supports group service names without explicit path
+    const armSocial = await fetch(`${mock.url}/__control/fault`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ service: "social", status: 429, remaining: 1 }),
+    });
+    expect(armSocial.status).toBe(200);
+    const xHit = await fetch(`${mock.url}/social/x/2/tweets`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "hello" }),
+    });
+    expect(xHit.status).toBe(429);
+  });
+
+  it("verifies real RS256 CF Access JWKS minting, rotation, municipal Socrata schema, webhooks-sink, Eventbrite UK, and buildMockServicesEnv", async () => {
+    // 1. CF Access RS256 JWKS + mint + verify + rotate + forged rejection
+    const certsRes = await fetch(`${mock.url}/cf-access/cdn-cgi/access/certs`);
+    expect(certsRes.status).toBe(200);
+    const jwks = (await certsRes.json()) as {
+      keys: Array<JsonWebKey & { kid: string; alg: string }>;
+      public_cert: { kid: string; cert: string };
+      public_certs: Array<{ kid: string; cert: string }>;
+    };
+    expect(jwks.keys.length).toBeGreaterThanOrEqual(1);
+    expect(jwks.public_cert.cert).toContain("-----BEGIN CERTIFICATE-----");
+
+    const mintRes = await fetch(`${mock.url}/_mock/cf-access/mint`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "staff@ntwrk.party", team: "twin-team", aud: "twin-observatory-aud-tag" }),
+    });
+    expect(mintRes.status).toBe(200);
+    const minted = (await mintRes.json()) as { ok: boolean; token: string; kid: string };
+    expect(minted.ok).toBe(true);
+    const parts = minted.token.split(".");
+    expect(parts).toHaveLength(3);
+    const pubJwk = jwks.keys.find((k) => k.kid === minted.kid)!;
+    const cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      { kty: pubJwk.kty, n: pubJwk.n, e: pubJwk.e },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const b64url = (s: string) => Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+    const sigOk = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      cryptoKey,
+      b64url(parts[2]!),
+      new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+    );
+    expect(sigOk).toBe(true);
+
+    // Forged JWT fails verification against published JWKS
+    const forgedRes = await fetch(`${mock.url}/_mock/cf-access/mint`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "staff@ntwrk.party", forge: true }),
+    });
+    const forged = (await forgedRes.json()) as { token: string };
+    const fParts = forged.token.split(".");
+    const forgedOk = await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5",
+      cryptoKey,
+      b64url(fParts[2]!),
+      new TextEncoder().encode(`${fParts[0]}.${fParts[1]}`),
+    );
+    expect(forgedOk).toBe(false);
+
+    // Key rotation publishes new key
+    const rotRes = await fetch(`${mock.url}/_mock/cf-access/rotate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ keepPrevious: true }),
+    });
+    const rotated = (await rotRes.json()) as { ok: boolean; kid: string; keyCount: number };
+    expect(rotated.ok).toBe(true);
+    expect(rotated.keyCount).toBe(2);
+
+    // 2. Municipal open-data (/municipal/:city.json) & NYC Parks Socrata schema
+    const parksRes = await fetch(`${mock.url}/discovery/nyc-parks`);
+    expect(parksRes.status).toBe(200);
+    const parksRows = (await parksRes.json()) as Array<Record<string, unknown>>;
+    expect(parksRows.length).toBeGreaterThan(0);
+    for (const row of parksRows) {
+      expect(String(row.guid)).toMatch(/^\d{1,18}$/);
+      expect((row.link as { url?: string })?.url).toMatch(/^https:\/\/www\.nycgovparks\.org\/events\/\d{4}\/\d{2}\/\d{2}\/[a-z0-9-]+$/i);
+      expect(String(row.starttime)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000$/);
+      expect(String(row.endtime)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000$/);
+      expect(typeof row.parknames).toBe("string");
+      expect(typeof row.coordinates).toBe("string");
+      expect(typeof row.categories).toBe("string");
+      expect(typeof row.description).toBe("string");
+    }
+    const parsedNyc = parseMunicipalOpenDataRows(parksRows, "nyc", clock.now(), 10);
+    expect(parsedNyc.length).toBeGreaterThan(0);
+
+    const envMap = buildMockServicesEnv(mock.url);
+    expect(resolveDevLoopbackUrl(undefined, "https://data.cityofnewyork.us", { PLATFORM_ENV: "dev", MOCK_SERVICES_URL: mock.url }, "/municipal")).toBe(`${mock.url}/municipal`);
+    const muniProvider = new MunicipalOpenDataProvider();
+    const muniRes = await muniProvider.fetchCandidates(
+      {
+        city: "nyc",
+        domain: "friendship",
+        kind: "ExtPublicMunicipalEvent",
+        publicTags: ["park"],
+        audienceCeiling: "AudienceAllAges",
+        limit: 5,
+      },
+      {
+        clock,
+        env: { PLATFORM_ENV: "dev", MOCK_SERVICES_URL: mock.url },
+        allowLiveNetwork: true,
+        timeoutMs: 5_000,
+        maxResponseBytes: 1_000_000,
+        userAgent: "thenetwork-test",
+      },
+    );
+    expect(muniRes.ok).toBe(true);
+    expect(muniRes.candidates.length).toBeGreaterThan(0);
+
+    // 3. Webhooks sink routes
+    expect((await fetch(`${mock.url}/webhooks-sink/ops/alert`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "alert test" }),
+    })).status).toBe(200);
+    expect((await fetch(`${mock.url}/webhooks-sink/ops/heartbeat`, { method: "GET" })).status).toBe(204);
+    expect((await fetch(`${mock.url}/webhooks-sink/backup/heartbeat`, { method: "POST" })).status).toBe(204);
+    expect((await fetch(`${mock.url}/webhooks-sink/marketing/attribution`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ event: "signup", city: "nyc" }),
+    })).status).toBe(200);
+    const sinkState = (await (await fetch(`${mock.url}/_mock/state/webhooks_sink`)).json()) as {
+      alerts: Array<{ format: string }>;
+      opsHeartbeats: unknown[];
+      backupHeartbeats: unknown[];
+      attributions: unknown[];
+    };
+    expect(sinkState.alerts).toHaveLength(1);
+    expect(sinkState.alerts[0]!.format).toBe("slack");
+    expect(sinkState.opsHeartbeats).toHaveLength(1);
+    expect(sinkState.backupHeartbeats).toHaveLength(1);
+    expect(sinkState.attributions).toHaveLength(1);
+
+    const ebUk = rewriteUrlToTwin("https://www.eventbrite.co.uk/d/united-kingdom--london/events/", mock.url);
+    expect(ebUk?.ruleId).toBe("eventbrite_web");
+    expect(ebUk?.rewrittenUrl).toBe(`${mock.url}/web/eventbrite/d/united-kingdom--london/events/`);
+    expect(envMap.SURPLUS_BASE_URL).toBe(`${mock.url}/llm/surplus/v1`);
+    expect(envMap.OBSERVATORY_CF_ACCESS_CERTS_URL).toBe(`${mock.url}/cf-access/cdn-cgi/access/certs`);
+    expect(envMap.MUNICIPAL_OPENDATA_BASE_URL).toBe(`${mock.url}/municipal`);
+    expect(envMap.ALERT_WEBHOOK_URL).toBe(`${mock.url}/webhooks-sink/ops/alert`);
+    expect(envMap.LUMA_WEB_BASE_URL).toBe(`${mock.url}/web/luma`);
+    expect(envMap.EVENTBRITE_WEB_BASE_URL).toBe(`${mock.url}/web/eventbrite`);
+
+    const restore = installTwinFetch({ mockBaseUrl: mock.url, env: { NODE_ENV: "test" }, strict: true });
+    try {
+      const ukRes = await fetch("https://www.eventbrite.co.uk/d/united-kingdom--london/events/");
+      expect(ukRes.status).toBe(200);
+      expect(ukRes.headers.get("content-type")).toContain("text/html");
+    } finally {
+      restore();
+    }
+  });
+
+  it("verifies strict verifyEmulatorParity shape contracts across all remaining twin services", async () => {
+    const basicTwilio = `Basic ${Buffer.from("ACmock:mock-token").toString("base64")}`;
+    const cases: Array<{
+      name: string;
+      method: string;
+      path: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+      expectedStatus: number;
+      expectedBody: unknown;
+      allowExtraKeys?: boolean;
+    }> = [
+      {
+        name: "cf-access",
+        method: "GET",
+        path: "/cf-access/cdn-cgi/access/certs",
+        expectedStatus: 200,
+        expectedBody: {
+          keys: [{ kty: "RSA", n: "abc", e: "AQAB", kid: "k1", alg: "RS256", use: "sig" }],
+          public_cert: { kid: "k1", cert: "-----BEGIN CERTIFICATE-----" },
+          public_certs: [{ kid: "k1", cert: "-----BEGIN CERTIFICATE-----" }],
+        },
+      },
+      {
+        name: "twilio-lookup",
+        method: "GET",
+        path: "/twilio/lookups/v2/PhoneNumbers/%2B12125550199",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: {
+          phone_number: "+12125550199",
+          valid: true,
+          country_code: "US",
+          line_type_intelligence: { type: "mobile", carrier_name: "AT&T Mobility" },
+        },
+      },
+      {
+        name: "twilio-rest",
+        method: "POST",
+        path: "/twilio/2010-04-01/Accounts/ACmock/Messages.json",
+        headers: { "content-type": "application/x-www-form-urlencoded", authorization: basicTwilio },
+        body: new URLSearchParams({ To: "+12125550199", From: "+14155550100", Body: "Parity" }).toString(),
+        expectedStatus: 201,
+        allowExtraKeys: true,
+        expectedBody: { sid: "SM_1", account_sid: "ACmock", to: "+12125550199", from: "+14155550100", body: "Parity", status: "queued" },
+      },
+      {
+        name: "sendgrid",
+        method: "POST",
+        path: "/email/sendgrid/v3/mail/send",
+        headers: { "content-type": "application/json", authorization: "Bearer sg" },
+        body: { from: { email: "a@ntwrk.local" }, personalizations: [{ to: [{ email: "b@ntwrk.local" }] }], subject: "Hi", content: [{ type: "text/plain", value: "Ok" }] },
+        expectedStatus: 202,
+        expectedBody: { message_id: "se_1", status: "accepted" },
+      },
+      {
+        name: "postmark",
+        method: "POST",
+        path: "/email/postmark/email",
+        headers: { "content-type": "application/json" },
+        body: { From: "a@ntwrk.local", To: "b@ntwrk.local", Subject: "Hi", TextBody: "Ok" },
+        expectedStatus: 200,
+        expectedBody: { To: "b@ntwrk.local", SubmittedAt: "2026-12-01T12:00:00.000Z", MessageID: "po_1", ErrorCode: 0, Message: "OK" },
+      },
+      {
+        name: "agentmail",
+        method: "POST",
+        path: "/email/agentmail/v0/inboxes/inb_1/messages/send",
+        headers: { "content-type": "application/json" },
+        body: { to: ["b@ntwrk.local"], subject: "Hi", text: "Ok" },
+        expectedStatus: 200,
+        expectedBody: { message_id: "ag_1", id: "ag_1", inbox_id: "inb_1", status: "delivered" },
+      },
+      {
+        name: "smtp",
+        method: "POST",
+        path: "/email/smtp/send",
+        headers: { "content-type": "application/json" },
+        body: { from: "a@ntwrk.local", to: ["b@ntwrk.local"], subject: "Hi", text: "Ok" },
+        expectedStatus: 200,
+        expectedBody: { messageId: "sm_1", id: "sm_1", accepted: ["b@ntwrk.local"] },
+      },
+      {
+        name: "meta-ads",
+        method: "POST",
+        path: "/ads/meta/v21.0/act_1/campaigns",
+        headers: { "content-type": "application/json" },
+        body: { name: "NYC", daily_budget: 5000 },
+        expectedStatus: 200,
+        expectedBody: { id: "meta_1", success: true },
+      },
+      {
+        name: "google-ads",
+        method: "POST",
+        path: "/ads/google/v18/customers/123/campaigns:mutate",
+        headers: { "content-type": "application/json" },
+        body: { operations: [{ create: { name: "NYC" } }] },
+        expectedStatus: 200,
+        expectedBody: { results: [{ resourceName: "customers/123/campaigns/gads_1" }] },
+      },
+      {
+        name: "tiktok-ads",
+        method: "POST",
+        path: "/ads/tiktok/open_api/v1.3/campaign/create/",
+        headers: { "content-type": "application/json" },
+        body: { campaign_name: "NYC", budget: 50 },
+        expectedStatus: 200,
+        expectedBody: { code: 0, message: "OK", data: { campaign_id: "ttads_1" } },
+      },
+      {
+        name: "reddit-ads",
+        method: "POST",
+        path: "/ads/reddit/api/v3/ad_accounts/a1/campaigns",
+        headers: { "content-type": "application/json" },
+        body: { name: "NYC" },
+        expectedStatus: 201,
+        allowExtraKeys: true,
+        expectedBody: { data: { id: "rads_1", name: "NYC" } },
+      },
+      {
+        name: "x-ads",
+        method: "POST",
+        path: "/ads/x/12/accounts/a1/campaigns",
+        headers: { "content-type": "application/json" },
+        body: { name: "NYC" },
+        expectedStatus: 201,
+        expectedBody: { data: { id: "xads_1", name: "NYC", entity_status: "ACTIVE" } },
+      },
+      {
+        name: "social-x",
+        method: "POST",
+        path: "/social/x/2/tweets",
+        headers: { "content-type": "application/json" },
+        body: { text: "Hello" },
+        expectedStatus: 201,
+        expectedBody: { data: { id: "x_1", text: "Hello" } },
+      },
+      {
+        name: "social-instagram",
+        method: "POST",
+        path: "/social/instagram/v21.0/me/media",
+        headers: { "content-type": "application/json" },
+        body: { caption: "Hello" },
+        expectedStatus: 200,
+        expectedBody: { id: "ig_1" },
+      },
+      {
+        name: "social-tiktok",
+        method: "POST",
+        path: "/social/tiktok/v2/post/publish/video/init/",
+        headers: { "content-type": "application/json" },
+        body: { post_info: { title: "Hello" } },
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { data: { publish_id: "tt_1", upload_url: "http://127.0.0.1/up" }, error: { code: "ok" } },
+      },
+      {
+        name: "social-reddit",
+        method: "POST",
+        path: "/social/reddit/api/submit",
+        headers: { "content-type": "application/json" },
+        body: { sr: "nyc", title: "Hello", text: "Body" },
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { json: { errors: [], data: { id: "rd_1", name: "t3_rd_1", url: "https://www.reddit.com/r/nyc/1" } } },
+      },
+      {
+        name: "social-linkedin",
+        method: "POST",
+        path: "/social/linkedin/rest/posts",
+        headers: { "content-type": "application/json" },
+        body: { commentary: "Hello" },
+        expectedStatus: 201,
+        expectedBody: { id: "urn:li:share:1" },
+      },
+      {
+        name: "social-discord",
+        method: "POST",
+        path: "/social/discord/api/v10/channels/c1/messages",
+        headers: { "content-type": "application/json" },
+        body: { content: "Hello" },
+        expectedStatus: 200,
+        expectedBody: { id: "dc_1", channel_id: "c1", content: "Hello", timestamp: "2026-12-01T12:00:00.000Z" },
+      },
+      {
+        name: "printful",
+        method: "POST",
+        path: "/ops/printful/orders",
+        headers: { "content-type": "application/json" },
+        body: { external_id: "pf1" },
+        expectedStatus: 200,
+        expectedBody: { code: 200, result: { id: "pf_1", status: "draft", external_id: "pf1" } },
+      },
+      {
+        name: "fourover",
+        method: "POST",
+        path: "/ops/fourover/orders",
+        headers: { "content-type": "application/json" },
+        body: { quantity: 100 },
+        expectedStatus: 200,
+        expectedBody: { order_id: "fo_1", id: "fo_1", status: "queued" },
+      },
+      {
+        name: "lob",
+        method: "POST",
+        path: "/ops/lob/v1/postcards",
+        headers: { "content-type": "application/json" },
+        body: { to: "123 Main" },
+        expectedStatus: 200,
+        expectedBody: { id: "psc_1", object: "postcard", expected_delivery_date: "2026-12-05" },
+      },
+      {
+        name: "elevenlabs",
+        method: "GET",
+        path: "/ops/elevenlabs/v1/voices",
+        expectedStatus: 200,
+        expectedBody: { voices: [{ voice_id: "v1", name: "Rachel", category: "premade" }] },
+      },
+      {
+        name: "hedra",
+        method: "POST",
+        path: "/ops/hedra/web-app/public/generations",
+        headers: { "content-type": "application/json" },
+        body: { text_prompt: "hi" },
+        expectedStatus: 200,
+        expectedBody: { id: "h_1", status: "queued", asset_url: "http://127.0.0.1/s3/h_1.mp4" },
+      },
+      {
+        name: "kling",
+        method: "POST",
+        path: "/ops/kling/v1/videos/text2video",
+        headers: { "content-type": "application/json" },
+        body: { prompt: "hi" },
+        expectedStatus: 200,
+        expectedBody: { code: 0, message: "SUCCEED", data: { task_id: "k_1", task_status: "submitted" } },
+      },
+      {
+        name: "tremendous",
+        method: "POST",
+        path: "/ops/tremendous/api/v2/orders",
+        headers: { "content-type": "application/json" },
+        body: { external_id: "trm1" },
+        expectedStatus: 200,
+        expectedBody: { order: { id: "trm_1", external_id: "trm1", status: "EXECUTED" } },
+      },
+      {
+        name: "rentahuman",
+        method: "POST",
+        path: "/ops/rentahuman/api/mcp",
+        headers: { "content-type": "application/json" },
+        body: { jsonrpc: "2.0", id: "1", method: "tools/list", params: {} },
+        expectedStatus: 200,
+        expectedBody: { jsonrpc: "2.0", id: "1", result: { tools: [{ name: "create_bounty", description: "Desc" }] } },
+      },
+      {
+        name: "greenhouse",
+        method: "GET",
+        path: "/ats/greenhouse/v1/boards/demo/jobs",
+        expectedStatus: 200,
+        expectedBody: { jobs: [], meta: { total: 0 } },
+      },
+      {
+        name: "lever",
+        method: "GET",
+        path: "/ats/lever/v0/postings/demo",
+        expectedStatus: 200,
+        expectedBody: [],
+      },
+      {
+        name: "ashby",
+        method: "GET",
+        path: "/ats/ashby/posting-api/job-board/demo",
+        expectedStatus: 200,
+        expectedBody: { apiVersion: "1", jobs: [] },
+      },
+      {
+        name: "adzuna",
+        method: "GET",
+        path: "/jobs/adzuna/v1/api/jobs/us/search/1",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { count: 1, results: [{ id: "j1", title: "Eng", company: { display_name: "Co" } }] },
+      },
+      {
+        name: "indeed-mcp",
+        method: "POST",
+        path: "/mcp/jobs",
+        headers: { "content-type": "application/json" },
+        body: { jsonrpc: "2.0", id: "1", method: "tools/list", params: {} },
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { jsonrpc: "2.0", id: "1", result: { tools: [{ name: "search_jobs", description: "Desc" }] } },
+      },
+      {
+        name: "taskrabbit",
+        method: "GET",
+        path: "/exchange/taskrabbit/v1/taskers",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { taskers: [{ id: "g1", title: "Assembly", summary: "Desc" }] },
+      },
+      {
+        name: "thumbtack",
+        method: "GET",
+        path: "/exchange/thumbtack/v1/pros",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { pros: [{ id: "g1", businessName: "Co", title: "Electric", summary: "Desc" }] },
+      },
+      {
+        name: "eventbrite",
+        method: "GET",
+        path: "/events/eventbrite/v3/organizations/org1/events",
+        expectedStatus: 200,
+        expectedBody: { pagination: { object_count: 0, page_number: 1, page_size: 50, page_count: 1, has_more_items: false }, events: [] },
+      },
+      {
+        name: "partiful",
+        method: "GET",
+        path: "/events/partiful/v1/events",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { events: [{ id: "e1", site: "partiful", city: "nyc", title: "Supper" }] },
+      },
+      {
+        name: "dating",
+        method: "GET",
+        path: "/dating/hinge/v1/feed",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { app: "hinge", total: 1, standalonePlatonic: false, profiles: [{ id: "d1", app: "hinge", city: "nyc" }] },
+      },
+      {
+        name: "exchange",
+        method: "GET",
+        path: "/exchange/streeteasy/v1/listings",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { site: "streeteasy", listings: [{ id: "ex1", site: "streeteasy", city: "nyc", title: "Apt" }] },
+      },
+      {
+        name: "devices-adb",
+        method: "GET",
+        path: "/wda/adb/devices",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { devices: [{ serial: "S1", platform: "android", model: "Pixel_9", batteryPct: 80, tempC: 30, charging: true, online: true }] },
+      },
+      {
+        name: "wda",
+        method: "GET",
+        path: "/wda/status",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { sessionId: null, value: { state: "success", ready: true, os: { name: "iOS", version: "18.4", sdkVersion: "18.4" } } },
+      },
+      {
+        name: "webhooks-sink",
+        method: "POST",
+        path: "/webhooks-sink/ops/alert",
+        headers: { "content-type": "application/json" },
+        body: { text: "parity alert" },
+        expectedStatus: 200,
+        expectedBody: { ok: true },
+      },
+      {
+        name: "hn-algolia",
+        method: "GET",
+        path: "/discovery/hn?query=nyc",
+        expectedStatus: 200,
+        expectedBody: { hits: [{ objectID: "hn1", title: "T", author: "a", url: "https://news.ycombinator.com/item?id=1", points: 10, created_at: "2026-12-01T12:00:00.000Z" }] },
+      },
+      {
+        name: "github",
+        method: "GET",
+        path: "/discovery/github?q=NYC",
+        expectedStatus: 200,
+        expectedBody: { total_count: 1, items: [{ id: 1, login: "u", html_url: "https://github.com/u", bio: "b", followers: 10, public_repos: 2 }] },
+      },
+      {
+        name: "openalex",
+        method: "GET",
+        path: "/discovery/openalex",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { results: [{ id: "https://openalex.org/A1", display_name: "Prof", works_count: 10, cited_by_count: 100 }] },
+      },
+      {
+        name: "sec",
+        method: "GET",
+        path: "/discovery/sec",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { hits: { hits: [{ _id: "f1", _source: { entity_name: "Acme", form: "D" } }] } },
+      },
+      {
+        name: "propublica",
+        method: "GET",
+        path: "/discovery/propublica",
+        expectedStatus: 200,
+        expectedBody: { organizations: [{ ein: 120000000, name: "Org", city: "New York", state: "NY" }] },
+      },
+      {
+        name: "clinicaltrials",
+        method: "GET",
+        path: "/discovery/clinicaltrials",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: { studies: [{ protocolSection: { identificationModule: { nctId: "NCT1", briefTitle: "Study" } } }] },
+      },
+      {
+        name: "municipal-nyc",
+        method: "GET",
+        path: "/municipal/nyc.json",
+        expectedStatus: 200,
+        allowExtraKeys: true,
+        expectedBody: [{ guid: "900101", link: { url: "https://www.nycgovparks.org/events/2026/11/03/x" }, title: "T", location: "Park", parknames: "Park", starttime: "2026-11-03T14:00:00.000", endtime: "2026-11-03T16:00:00.000", categories: "Free", coordinates: "40.7308, -73.9973", description: "Open to all ages." }],
+      },
+    ];
+
+    for (const tc of cases) {
+      const capture = makeCanonicalCapture(tc.method, `https://api.example.invalid${tc.path}`, tc.expectedStatus, tc.expectedBody);
+      const parity = await verifyEmulatorParity({
+        realCapture: capture,
+        emulatorOrigin: mock.url,
+        path: tc.path,
+        method: tc.method,
+        headers: tc.headers,
+        body: tc.body,
+        diffOptions: { allowExtraKeys: tc.allowExtraKeys ?? false },
+      });
+      expect(parity.ok, `${tc.name} parity issues: ${JSON.stringify(parity.issues)}`).toBe(true);
+    }
+
+    const s3Put = await fetch(`${mock.url}/s3/parity-bucket/hello.txt`, {
+      method: "PUT",
+      headers: { "content-type": "text/plain" },
+      body: "hello-r2",
+    });
+    expect(s3Put.status).toBe(200);
+    const s3Get = await fetch(`${mock.url}/s3/parity-bucket/hello.txt`);
+    expect(s3Get.status).toBe(200);
+    expect(await s3Get.text()).toBe("hello-r2");
+
+    const openaiParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture(
+        "POST",
+        "https://api.openai.com/v1/chat/completions",
+        200,
+        {
+          id: "chatcmpl_1",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "gpt-6-luna",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            completion_tokens_details: { reasoning_tokens: 0 },
+            prompt_tokens_details: { cached_tokens: 0 },
+          },
+        },
+      ),
+      emulatorOrigin: mock.url,
+      path: "/llm/openai/v1/chat/completions",
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer sk-openai-parity" },
+      body: { model: "gpt-6-luna", messages: [{ role: "user", content: "Say hello" }] },
+    });
+    expect(openaiParity.ok, `openai parity issues: ${JSON.stringify(openaiParity.issues)}`).toBe(true);
+
+    const r2ListParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture(
+        "GET",
+        "https://acct.r2.cloudflarestorage.com/parity-bucket?list-type=2",
+        200,
+        "<ListBucketResult></ListBucketResult>",
+        "application/xml; charset=utf-8",
+      ),
+      emulatorOrigin: mock.url,
+      path: "/s3/parity-bucket?list-type=2",
+      method: "GET",
+    });
+    expect(r2ListParity.ok, `r2 list parity issues: ${JSON.stringify(r2ListParity.issues)}`).toBe(true);
+    const r2ListXml = await (await fetch(`${mock.url}/s3/parity-bucket?list-type=2`)).text();
+    expect(r2ListXml).toContain("<ListBucketResult");
+    expect(r2ListXml).toContain("<Key>hello.txt</Key>");
+
+    const r2MissingParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture(
+        "GET",
+        "https://acct.r2.cloudflarestorage.com/parity-bucket/missing.txt",
+        404,
+        "<Error><Code>NoSuchKey</Code></Error>",
+        "application/xml; charset=utf-8",
+      ),
+      emulatorOrigin: mock.url,
+      path: "/s3/parity-bucket/missing.txt",
+      method: "GET",
+    });
+    expect(r2MissingParity.ok, `r2 missing parity issues: ${JSON.stringify(r2MissingParity.issues)}`).toBe(true);
+    const r2ErrXml = await (await fetch(`${mock.url}/s3/parity-bucket/missing.txt`)).text();
+    expect(r2ErrXml).toContain("<Code>NoSuchKey</Code>");
+
+    const verifier = "parity-pkce-verifier-0123456789abcdef";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const cloudAuthPost = await fetch(`${mock.url}/cloud/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        challenge,
+        state: "parity-state-1",
+        networkSite: "http://127.0.0.1:5103",
+        phone: "+12125550171",
+      }).toString(),
+      redirect: "manual",
+    });
+    expect(cloudAuthPost.status).toBe(303);
+    const cloudCode = new URL(cloudAuthPost.headers.get("location")!).searchParams.get("code")!;
+    expect(cloudCode).toMatch(/^enso_[a-f0-9]{64}$/);
+
+    const cloudExchangeBody: Record<string, unknown> = {
+      userId: "u1",
+      organizationId: "org_1",
+      stewardUserId: "st_1",
+      e164: "+12125550171",
+      issuedAt: 1700000000,
+      expiresAt: 1700000300000,
+      identity: {
+        userId: "u1",
+        organizationId: "org_1",
+        stewardUserId: "st_1",
+        e164: "+12125550171",
+        issuedAt: 1700000000,
+        expiresAt: 1700000300000,
+      },
+      proof: "ensd_1",
+    };
+    let issuedProof = "";
+    const cloudExchangeParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture("POST", "https://api.eliza.app/api/auth/sso-bridge/network-exchange", 200, cloudExchangeBody),
+      emulatorOrigin: mock.url,
+      path: "/cloud/api/auth/sso-bridge/network-exchange",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { code: cloudCode, codeVerifier: verifier },
+      fetchImpl: async (input, init) => {
+        const res = await fetch(input, init);
+        const clone = (await res.clone().json()) as { proof?: string };
+        issuedProof = clone.proof ?? "";
+        return res;
+      },
+    });
+    expect(cloudExchangeParity.ok, `eliza-cloud exchange parity issues: ${JSON.stringify(cloudExchangeParity.issues)}`).toBe(true);
+    expect(issuedProof).toMatch(/^ensd_[a-f0-9]{64}$/);
+
+    const cloudValidateParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture("POST", "https://api.eliza.app/api/auth/sso-bridge/network-validate", 200, {
+        ok: true,
+        identity: cloudExchangeBody.identity,
+      }),
+      emulatorOrigin: mock.url,
+      path: "/cloud/api/auth/sso-bridge/network-validate",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { proof: issuedProof },
+    });
+    expect(cloudValidateParity.ok, `eliza-cloud validate parity issues: ${JSON.stringify(cloudValidateParity.issues)}`).toBe(true);
+
+    const gmailSentParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture("POST", "https://mail.google.com/gmail/api/mock-sent", 200, {
+        ok: true,
+        threadId: "thr_1",
+        record: {
+          slot: "1",
+          account: "operator@ntwrk.local",
+          threadId: "thr_1",
+          to: ["prospect@example.test"],
+          subject: "Parity",
+          bodyText: "Hello",
+          bodyHtml: "<p>Hello</p>",
+          attachments: [],
+          sentAtMs: 1700000000000,
+        },
+      }),
+      emulatorOrigin: mock.url,
+      path: "/gmail/api/mock-sent",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        slot: "1",
+        account: "operator@ntwrk.local",
+        to: ["prospect@example.test"],
+        subject: "Parity",
+        bodyText: "Hello",
+        bodyHtml: "<p>Hello</p>",
+      },
+    });
+    expect(gmailSentParity.ok, `gmail-web sent parity issues: ${JSON.stringify(gmailSentParity.issues)}`).toBe(true);
+
+    const gmailInboxParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture(
+        "GET",
+        "https://mail.google.com/mail/u/1/",
+        200,
+        "<!doctype html><html></html>",
+        "text/html; charset=utf-8",
+      ),
+      emulatorOrigin: mock.url,
+      path: "/gmail/mail/u/1/",
+      method: "GET",
+    });
+    expect(gmailInboxParity.ok, `gmail-web inbox parity issues: ${JSON.stringify(gmailInboxParity.issues)}`).toBe(true);
+
+    const arxivParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture(
+        "GET",
+        "https://export.arxiv.org/api/query?search_query=cs.AI",
+        200,
+        "<feed></feed>",
+        "application/atom+xml; charset=utf-8",
+      ),
+      emulatorOrigin: mock.url,
+      path: "/discovery/arxiv?search_query=cs.AI",
+      method: "GET",
+    });
+    expect(arxivParity.ok, `arxiv parity issues: ${JSON.stringify(arxivParity.issues)}`).toBe(true);
+    const arxivXml = await (await fetch(`${mock.url}/discovery/arxiv?search_query=cs.AI`)).text();
+    expect(arxivXml).toContain("<updated>");
+    expect(arxivXml).toContain("<published>");
+    expect(arxivXml).toContain('rel="alternate"');
+
+    const youtubeParity = await verifyEmulatorParity({
+      realCapture: makeCanonicalCapture(
+        "GET",
+        "https://www.youtube.com/feeds/videos.xml?channel_id=UCmockstreet01",
+        200,
+        "<feed></feed>",
+        "application/atom+xml; charset=utf-8",
+      ),
+      emulatorOrigin: mock.url,
+      path: "/discovery/youtube-rss?channel_id=UCmockstreet01",
+      method: "GET",
+    });
+    expect(youtubeParity.ok, `youtube parity issues: ${JSON.stringify(youtubeParity.issues)}`).toBe(true);
+    const ytXml = await (await fetch(`${mock.url}/discovery/youtube-rss?channel_id=UCmockstreet01`)).text();
+    expect(ytXml).toContain("<yt:videoId>");
+
+    const obsDir = mkdtempSync(path.join(tmpdir(), "emulate-osm-parity-"));
+    const obsServer = await createObservatoryServer({ port: 0, audit: { dir: obsDir }, mode: "game" });
+    try {
+      const osmParity = await verifyEmulatorParity({
+        realCapture: makeCanonicalCapture(
+          "GET",
+          "https://tile.openstreetmap.org/12/1205/1539.svg",
+          200,
+          "<svg></svg>",
+          "image/svg+xml; charset=utf-8",
+        ),
+        emulatorOrigin: obsServer.url,
+        path: "/api/tiles/12/1205/1539.svg",
+        method: "GET",
+      });
+      expect(osmParity.ok, `openstreetmap parity issues: ${JSON.stringify(osmParity.issues)}`).toBe(true);
+      const tileSvg = await (await fetch(`${obsServer.url}/api/tiles/12/1205/1539.svg`)).text();
+      expect(tileSvg).toContain("<svg");
+    } finally {
+      await obsServer.stop();
+      rmSync(obsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps all 60 manifest services in SERVICE_FAULT_PATHS without wildcard fallback, supports Adzuna /gb/, Socrata /events/parks/:city, and HTML JSON-LD Luma/Eventbrite discovery", async () => {
+    const manifest = loadManifest(REPO_ROOT, DEFAULT_MANIFEST_PATH);
+    expect(manifest.entries).toHaveLength(61);
+    const missingFaultMappings = manifest.entries
+      .map((e) => e.service)
+      .filter((svc) => {
+        const paths = SERVICE_FAULT_PATHS[normalizeMockServiceTag(svc)];
+        return !paths || paths.length === 0 || paths.includes("*");
+      });
+    expect(missingFaultMappings).toEqual([]);
+
+    const armPrintful = await fetch(`${mock.url}/__control/fault`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibestack-namespace": "fault-iso" },
+      body: JSON.stringify({ service: "printful", status: 503, remaining: 1 }),
+    });
+    expect(armPrintful.status).toBe(200);
+    const lobRes = await fetch(`${mock.url}/ops/lob/v1/postcards`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibestack-namespace": "fault-iso" },
+      body: JSON.stringify({ to: "123 Main" }),
+    });
+    expect(lobRes.status).toBe(200);
+    const pfRes = await fetch(`${mock.url}/ops/printful/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibestack-namespace": "fault-iso" },
+      body: JSON.stringify({ external_id: "pf-fault-1" }),
+    });
+    expect(pfRes.status).toBe(503);
+
+    const adzunaGb = await fetch(`${mock.url}/jobs/adzuna/v1/api/jobs/gb/search/1?what=engineer`);
+    expect(adzunaGb.status).toBe(200);
+    const adzunaGbJson = (await adzunaGb.json()) as { count: number; results: unknown[] };
+    expect(Array.isArray(adzunaGbJson.results)).toBe(true);
+
+    const parksRes = await fetch(`${mock.url}/events/parks/nyc`);
+    expect(parksRes.status).toBe(200);
+    const parksRows = (await parksRes.json()) as Array<Record<string, unknown>>;
+    expect(parksRows.length).toBeGreaterThan(0);
+    expect(String(parksRows[0]!.guid)).toMatch(/^\d+$/);
+    expect((parksRows[0]!.link as { url?: string })?.url).toContain("nycgovparks.org/events/");
+    expect(typeof parksRows[0]!.starttime).toBe("string");
+    expect(typeof parksRows[0]!.parknames).toBe("string");
+    expect(typeof parksRows[0]!.coordinates).toBe("string");
+    expect(parseMunicipalOpenDataRows(parksRows, "nyc", clock.now(), 10).length).toBeGreaterThan(0);
+
+    const envMap = buildMockServicesEnv(mock.url);
+    const fetchCtx = {
+      clock,
+      env: envMap,
+      allowLiveNetwork: true,
+      timeoutMs: 5_000,
+      maxResponseBytes: 1_000_000,
+      userAgent: "thenetwork-parity-test",
+    };
+    const lumaRes = await new LumaEventsProvider().fetchCandidates(
+      {
+        city: "nyc",
+        domain: "friendship",
+        kind: "ExtPublicEvent",
+        publicTags: ["coffee"],
+        audienceCeiling: "AudienceAdult18",
+        limit: 5,
+      },
+      fetchCtx,
+    );
+    expect(lumaRes.ok).toBe(true);
+    expect(lumaRes.candidates.length).toBeGreaterThan(0);
+
+    const ebRes = await new EventbriteEventsProvider().fetchCandidates(
+      {
+        city: "nyc",
+        domain: "friendship",
+        kind: "ExtPublicEvent",
+        publicTags: ["music"],
+        audienceCeiling: "AudienceAdult18",
+        limit: 5,
+      },
+      fetchCtx,
+    );
+    expect(ebRes.ok).toBe(true);
+    expect(ebRes.candidates.length).toBeGreaterThan(0);
+  });
+
+  it("blocks non-loopback Node http.request and https.request when installNodeHttpEgressGuard is enabled", async () => {
+    const guard = installNodeHttpEgressGuard({ env: { NODE_ENV: "test" } });
+    try {
+      expect(() => http.request("http://example.invalid/ping")).toThrow(TwinExternalLeakError);
+      expect(() => http.get("http://api.openai.com/v1/models")).toThrow(TwinExternalLeakError);
+      expect(() => https.request("https://example.invalid/v1/ping")).toThrow(TwinExternalLeakError);
+      expect(() => https.get(new URL("https://api.resend.com/emails"))).toThrow(TwinExternalLeakError);
+      expect(() => http.request({ hostname: "evil.example", port: 80, path: "/" })).toThrow(TwinExternalLeakError);
+      expect(() => https.request({ host: "api.daily.co:443", path: "/v1/rooms" })).toThrow(TwinExternalLeakError);
+
+      // Loopback Node http.request to the running mock server still succeeds
+      const statusCode = await new Promise<number>((resolve, reject) => {
+        const req = http.request(`${mock.url}/__control/state`, { method: "GET" }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+      expect(statusCode).toBe(200);
+    } finally {
+      guard.restore();
+    }
+
+    // Opt-in guardNodeHttp via installTwinFetch also fails closed on raw https.request and restores cleanly
+    const restoreTwin = installTwinFetch({
+      mockBaseUrl: mock.url,
+      env: { NODE_ENV: "test" },
+      guardNodeHttp: true,
+    });
+    try {
+      expect(() => https.request("https://api.example.invalid/blocked")).toThrow(TwinExternalLeakError);
+    } finally {
+      restoreTwin.restore();
+    }
+
+    // work-comms mirror endpoints (/emails, /v1/rooms, /meetings) with namespace isolation
+    const emailRes = await fetch(`${mock.url}/work-comms/emails`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibestack-namespace": "wc-ns-a" },
+      body: JSON.stringify({ to: ["eng@example.test"], subject: "Intro", text: "Hello" }),
+    });
+    expect(emailRes.status).toBe(200);
+
+    const roomRes = await fetch(`${mock.url}/work-comms/v1/rooms`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibestack-namespace": "wc-ns-a" },
+      body: JSON.stringify({ name: "intro-room-1", privacy: "private" }),
+    });
+    expect(roomRes.status).toBe(200);
+    expect(((await roomRes.json()) as { name: string }).name).toBe("intro-room-1");
+
+    const meetingRes = await fetch(`${mock.url}/work-comms/meetings`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vibestack-namespace": "wc-ns-a" },
+      body: JSON.stringify({ title: "Hiring sync", participants: ["u1", "u2"] }),
+    });
+    expect(meetingRes.status).toBe(201);
+
+    const nsBState = (await (
+      await fetch(`${mock.url}/__control/state?namespace=wc-ns-b`)
+    ).json()) as {
+      state: { workComms: { emails: number; bouncedRecipients: string[]; meetings: number; dailyRooms: number } };
+    };
+    expect(nsBState.state.workComms).toEqual({ emails: 0, bouncedRecipients: [], meetings: 0, dailyRooms: 0 });
   });
 });

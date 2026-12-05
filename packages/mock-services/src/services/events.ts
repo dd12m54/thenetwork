@@ -104,13 +104,54 @@ export async function handleEventsRequest(
   const l2 = getLayer2State(ctx.state);
   const nowMs = ctx.registry.clock.now();
 
-  // ── 1. Meetup GraphQL (/events/meetup/gql-ext) ──────────────────────────
-  if (path === "/events/meetup/gql-ext" && method === "POST") {
+  // ── 1. Meetup GraphQL (/events/meetup/gql-ext or /events/meetup/gql) ────
+  if ((path === "/events/meetup/gql-ext" || path === "/events/meetup/gql") && method === "POST") {
     const body = await parseJsonBody(req);
     const query = strField(body, "query", "");
     const variables = (body.variables && typeof body.variables === "object"
       ? (body.variables as Record<string, unknown>)
       : {}) as Record<string, unknown>;
+
+    if (query.includes("PollEventRsvps") || /\bevent\s*\(/.test(query) || query.includes("rsvps")) {
+      const eventId = strField(variables, "eventId", "") || strField(variables, "id", "");
+      const ev = eventId ? l2.events.get(eventId) : undefined;
+      if (!ev || ev.site !== "meetup") {
+        return {
+          service: "events",
+          response: jsonResponse({ data: { event: null } }),
+          requestSummary: { site: "meetup", op: "PollEventRsvps", eventId },
+        };
+      }
+      return {
+        service: "events",
+        response: jsonResponse({
+          data: {
+            event: {
+              id: ev.id,
+              status: "PUBLISHED",
+              rsvps: {
+                edges: ev.guests.map((g) => ({
+                  node: {
+                    id: g.id,
+                    status: g.status === "declined" ? "NO" : g.status === "waitlist" ? "WAITLIST" : "YES",
+                    updated: new Date(g.registeredAtMs).toISOString(),
+                    member: {
+                      id: g.id,
+                      name: g.fullName,
+                    },
+                    answer: g.registrationAnswers[0]
+                      ? { text: g.registrationAnswers[0].answer }
+                      : null,
+                  },
+                })),
+              },
+            },
+          },
+        }),
+        requestSummary: { site: "meetup", op: "PollEventRsvps", eventId },
+        responseSummary: { rsvps: ev.guests.length },
+      };
+    }
 
     if (query.toLowerCase().includes("createevent")) {
       const input = (variables.input && typeof variables.input === "object"
@@ -146,8 +187,11 @@ export async function handleEventsRequest(
                 id: created.id,
                 title: created.title,
                 eventUrl: created.url,
+                status: "PUBLISHED",
+                maxTickets: 10,
                 dateTime: new Date(created.startsAtMs).toISOString(),
               },
+              errors: [],
             },
           },
         }),
@@ -285,7 +329,7 @@ export async function handleEventsRequest(
 
   if (path === "/events/luma/v1/events/guests/get" && method === "GET") {
     const eventId = url.searchParams.get("event_id") ?? url.searchParams.get("event_api_id") ?? "";
-    const guestId = url.searchParams.get("id") ?? url.searchParams.get("guest_api_id") ?? "";
+    const guestId = url.searchParams.get("id") ?? url.searchParams.get("guest_id") ?? url.searchParams.get("guest_api_id") ?? "";
     const ev = eventId ? l2.events.get(eventId) : undefined;
     const candidates = ev ? ev.guests : [...l2.events.values()].flatMap((e) => e.guests);
     const found = candidates.find((g) => g.id === guestId || g.email === guestId);
@@ -295,18 +339,37 @@ export async function handleEventsRequest(
         response: jsonResponse({ error: "guest_not_found", eventId, guestId }, 404),
       };
     }
+    const answers = found.registrationAnswers.map((a) => ({
+      question_id: a.id,
+      question_type: "text",
+      label: a.label,
+      value: a.answer,
+      answer: a.answer,
+    }));
     return {
       service: "luma",
       response: jsonResponse({
+        id: found.id,
+        api_id: found.id,
+        event_id: found.eventId,
+        approval_status: found.status,
+        phone_number: found.phone ?? null,
+        user_first_name: found.firstName,
+        user_name: found.fullName,
+        registration_answers: answers,
         guest: {
+          id: found.id,
           api_id: found.id,
           event_api_id: found.eventId,
+          event_id: found.eventId,
           name: found.fullName,
           first_name: found.firstName,
+          user_name: found.fullName,
+          user_first_name: found.firstName,
           email: found.email,
           phone_number: found.phone ?? null,
           approval_status: found.status,
-          registration_answers: found.registrationAnswers,
+          registration_answers: answers,
         },
       }),
       requestSummary: { site: "luma", op: "guests.get", guestId },
@@ -316,7 +379,7 @@ export async function handleEventsRequest(
   if (path === "/events/luma/v1/events/guests/update-status" && method === "POST") {
     const body = await parseJsonBody(req);
     const eventId = strField(body, "event_api_id", "") || strField(body, "event_id", "");
-    const guestId = strField(body, "guest_api_id", "") || strField(body, "id", "");
+    const guestId = strField(body, "guest_id", "") || strField(body, "guest_api_id", "") || strField(body, "id", "");
     const status = strField(body, "status", "approved") as SeedEventGuest["status"];
     const ev = l2.events.get(eventId);
     if (!ev) {
@@ -330,7 +393,13 @@ export async function handleEventsRequest(
     ev.guests[idx] = updated;
     return {
       service: "luma",
-      response: jsonResponse({ ok: true, guest: updated }),
+      response: jsonResponse({
+        ok: true,
+        event_id: eventId,
+        guest_id: guestId,
+        approval_status: updated.status,
+        guest: updated,
+      }),
       requestSummary: { site: "luma", op: "guests.update-status", guestId, status },
     };
   }
@@ -494,26 +563,41 @@ export async function handleEventsRequest(
   const parksMatch = /^\/events\/parks\/([^/]+)\/?$/.exec(path);
   if (parksMatch && method === "GET") {
     const city = normalizeCity(decodeURIComponent(parksMatch[1]!));
+    const cityCoords: Readonly<Record<string, string>> = {
+      nyc: "40.7308, -73.9973",
+      sf: "37.7694, -122.4862",
+      la: "34.0837, -118.2702",
+    };
     const events = [...l2.events.values()]
       .filter((e) => e.site === "parks")
       .filter((e) => (!city || e.city === city))
-      .map((e) => {
+      .map((e, i) => {
         const startIso = new Date(e.startsAtMs).toISOString();
         const endIso = new Date(e.endsAtMs).toISOString();
+        const guid = String(900_000 + ctx.state.seed * 100 + i + 1);
+        const slug = e.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || `park-event-${i + 1}`;
+        const datePath = startIso.slice(0, 10).replaceAll("-", "/");
+        const officialUrl = e.city === "nyc" ? `https://www.nycgovparks.org/events/${datePath}/${slug}` : e.url;
         return {
+          guid,
+          link: { url: officialUrl },
           event_id: e.id,
           title: e.title,
           description: e.description,
           location: e.venueName,
+          parknames: e.venueName,
           location_description: `${e.venueAddress} (${e.neighborhood})`,
+          starttime: startIso.replace(/Z$/, ""),
+          endtime: endIso.replace(/Z$/, ""),
           date: startIso.slice(0, 10),
           start_time: startIso.slice(11, 16),
           end_time: endIso.slice(11, 16),
           cost_free: e.priceCents === 0 ? "1" : "0",
-          categories: e.tags.join(", "),
+          categories: e.tags.join("|"),
+          coordinates: cityCoords[e.city] ?? cityCoords.nyc,
           all_ages: e.vettedAllAges,
           city: e.city,
-          url: e.url,
+          url: officialUrl,
         };
       });
     return {

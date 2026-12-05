@@ -1,10 +1,12 @@
 #!/usr/bin/env -S node --import=tsx
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { CITY_IDS, isCity, resolveDevLoopbackUrl, type City, type TrajectoryKind, type TrajectoryQuery, type TrajectoryStatus } from "@thenetwork/core";
+import { CITY_IDS, devLoopbackUrl, isCity, isDevLoopbackAllowed, isLoopbackHostname, isSimulationLoopbackAllowed, RealClock, resolveDevLoopbackUrl, type City, type Clock, type TrajectoryKind, type TrajectoryQuery, type TrajectoryStatus } from "@thenetwork/core";
 import type { UnifiedChaosRule } from "@thenetwork/sim";
 import {
   exportAnalyticsPayload, normalizeSliceQuery, normalizeTimeSeriesGranularity, parseAnalyticsFilter, validateReadOnlyAnalyticsSql,
+  type EmulatorManifestEntryView, type EmulatorManifestResponse, type MockTrafficEntry,
 } from "./analytics.ts";
 import { serveHttp, type HttpServer as Server, type ServerWebSocket } from "../../../packages/core/src/runtime/http.ts";
 import { buildWebRoutes } from "./web-assets.ts";
@@ -50,6 +52,7 @@ export interface ServerOptions {
   lab?: LabOptions;
   allowedOrigins?: string[];
   mode?: Mode;
+  clock?: Clock;
   game?: GameOptions;
   real?: RealOptions & { appUrls?: Partial<Record<AppId, string>> };
   peopleUrl?: string | false;
@@ -57,6 +60,8 @@ export interface ServerOptions {
   minTokenLength?: number;
   socketCheckMs?: number;
   staffRolesEveryMs?: number;
+  mockServicesUrl?: string | false;
+  tileUrl?: string;
 }
 
 export interface ObservatoryServer {
@@ -75,7 +80,17 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 const ANY_INTERFACE = new Set(["0.0.0.0", "::", "[::]"]);
 export const REVEAL_MAX_MINUTES = 15;
 export const READ_AUDIT_DEDUPE_MS = 60_000;
-const DEDUPED_READS = new Set(["read_member", "read_timeline"]);
+const DEDUPED_READS = new Set([
+  "read_member",
+  "read_timeline",
+  "read_analytics",
+  "read_mock_traffic",
+  "read_mock_chaos",
+  "read_mock_manifest",
+  "read_mock_requests",
+  "read_mock_state",
+  "read_mock_fault",
+]);
 export const PERSON_REASON_MIN = 5;
 export const REVIEW_SECONDS_MAX = 1800;
 export const WS_TICKET_MS = 30_000;
@@ -106,6 +121,137 @@ export const MODE_HEADER = "x-observatory-mode";
 
 interface WsData { app: AppId; user: StaffUser; cls: ViewClass; truth: boolean; grantsKey: string }
 
+const MANIFEST_URL = new URL("../../../emulators/manifest.json", import.meta.url);
+const DEFAULT_OFFLINE_TILE_URL = "/api/tiles/{z}/{x}/{y}.svg";
+
+function resolveTileUrl(override?: string): string {
+  const raw = (override ?? process.env.OBSERVATORY_TILE_URL ?? "").trim();
+  if (!raw) return DEFAULT_OFFLINE_TILE_URL;
+  if ((raw.startsWith("/") && !raw.startsWith("//")) || /^https?:\/\//i.test(raw)) return raw;
+  return DEFAULT_OFFLINE_TILE_URL;
+}
+
+const CHAOS_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+function isValidChaosId(id: string): boolean {
+  return CHAOS_ID_RE.test(id) && id !== "." && id !== "..";
+}
+
+function validateChaosFaultPayload(fault: unknown): string | null {
+  if (!fault || typeof fault !== "object" || Array.isArray(fault)) return "chaos rule fault must be an object";
+  const rec = fault as Record<string, unknown>;
+  if (typeof rec.kind !== "string" || !rec.kind.trim()) return "chaos rule fault.kind is required";
+  if (rec.kind === "http_error") {
+    const st = rec.status;
+    if (typeof st !== "number" || !Number.isInteger(st) || st < 100 || st > 599) {
+      return "chaos http_error status must be an integer between 100 and 599";
+    }
+  }
+  return null;
+}
+
+function validateControlFaultPayload(body: Record<string, unknown>): string | null {
+  if (body.clear === true) return null;
+  const items: Record<string, unknown>[] = Array.isArray(body.rules)
+    ? body.rules.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object" && !Array.isArray(x)))
+    : [body];
+  if (Array.isArray(body.rules) && (body.rules.length > 20 || items.length !== body.rules.length)) {
+    return "rules must be an array of at most 20 fault rule objects";
+  }
+  for (const item of items) {
+    if (item.path !== undefined) {
+      if (typeof item.path !== "string" || item.path.length > 512) return "fault path must be a string up to 512 characters";
+    }
+    if (item.status !== undefined) {
+      const st = Number(item.status);
+      if (!Number.isInteger(st) || st < 100 || st > 599) return "fault status must be an integer between 100 and 599";
+    }
+    if (item.delayMs !== undefined || item.delay_ms !== undefined) {
+      const delay = Number(item.delayMs ?? item.delay_ms);
+      if (!Number.isFinite(delay) || delay < 0 || delay > 30_000) return "fault delayMs must be between 0 and 30000";
+    }
+    if (item.remaining !== undefined || item.times !== undefined) {
+      const rem = Number(item.remaining ?? item.times);
+      if (!Number.isInteger(rem) || rem < 0 || rem > 10_000) return "fault remaining must be an integer between 0 and 10000";
+    }
+    if (item.probability !== undefined) {
+      const prob = Number(item.probability);
+      if (!Number.isFinite(prob) || prob < 0 || prob > 1) return "fault probability must be between 0 and 1";
+    }
+  }
+  return null;
+}
+
+function normalizeControlRequests(raw: unknown): unknown[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    if (!item || typeof item !== "object") return item;
+    const rec = item as Record<string, unknown>;
+    const ts = typeof rec.ts === "number" && Number.isFinite(rec.ts)
+      ? rec.ts
+      : typeof rec.at === "number" && Number.isFinite(rec.at)
+        ? rec.at
+        : undefined;
+    return ts !== undefined && rec.ts === undefined ? { ...rec, ts } : rec;
+  });
+}
+
+async function fetchMockUpstream(url: string, init?: RequestInit): Promise<Response | null> {
+  try {
+    return await fetch(url, { ...init, signal: AbortSignal.timeout(5_000) });
+  } catch {
+    return null;
+  }
+}
+
+function renderOfflineMapTile(z: number, x: number, y: number): string {
+  const major = ((x + y) & 1) === 0 ? "#121720" : "#10151e";
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">`
+    + `<rect width="256" height="256" fill="${major}"/>`
+    + `<path d="M64 0V256M128 0V256M192 0V256M0 64H256M0 128H256M0 192H256" stroke="#1b2330" stroke-width="1"/>`
+    + `<path d="M0 0H256V256H0Z" fill="none" stroke="#243041" stroke-width="1"/>`
+    + `<text x="8" y="18" fill="#3a4a61" font-family="monospace" font-size="10">${z}/${x}/${y}</text>`
+    + `</svg>`;
+}
+
+function normalizeRawTrafficEntries(rawEntries: unknown[]): MockTrafficEntry[] {
+  const entries: MockTrafficEntry[] = [];
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const raw = rawEntries[idx];
+    if (!raw || typeof raw !== "object") continue;
+    const rec = raw as Record<string, unknown>;
+    const seq = typeof rec.seq === "number" && Number.isFinite(rec.seq) ? rec.seq : idx + 1;
+    const ts = typeof rec.simTimeMs === "number" && Number.isFinite(rec.simTimeMs)
+      ? rec.simTimeMs
+      : typeof rec.ts === "number" && Number.isFinite(rec.ts)
+        ? rec.ts
+        : 0;
+    const chaosApplied = typeof rec.chaosApplied === "string" && rec.chaosApplied
+      ? rec.chaosApplied
+      : typeof rec.chaosRuleId === "string" && rec.chaosRuleId
+        ? rec.chaosRuleId
+        : undefined;
+    const webhookTriggered = Array.isArray(rec.webhookTriggered)
+      ? rec.webhookTriggered.map(v => String(v))
+      : undefined;
+    entries.push({
+      id: typeof rec.id === "string" && rec.id ? rec.id : String(seq),
+      seq,
+      ts,
+      service: typeof rec.service === "string" ? rec.service : "unknown",
+      method: typeof rec.method === "string" ? rec.method : "GET",
+      path: typeof rec.path === "string" ? rec.path : "/",
+      status: typeof rec.status === "number" && Number.isFinite(rec.status) ? rec.status : 0,
+      latencyMs: typeof rec.latencyMs === "number" && Number.isFinite(rec.latencyMs) ? rec.latencyMs : 0,
+      ...(typeof rec.sessionId === "string" ? { sessionId: rec.sessionId } : {}),
+      ...(chaosApplied ? { chaosRuleId: chaosApplied, chaosApplied } : {}),
+      webhook: Boolean((webhookTriggered && webhookTriggered.length > 0) || rec.webhook),
+      ...(webhookTriggered && webhookTriggered.length > 0 ? { webhookTriggered } : {}),
+    });
+  }
+  return entries;
+}
+
 function grantsFingerprint(u: StaffUser, app: AppId, m: Mode): string {
   return app === "ntwrk"
     ? u.grants.map(g => `${g.role}@${g.app}`).sort().join(",")
@@ -113,6 +259,7 @@ function grantsFingerprint(u: StaffUser, app: AppId, m: Mode): string {
 }
 
 const SIM: readonly StaffRole[] = ["reviewer", "safety", "engineer"];
+const MOCK_WRITE_ROLES: readonly StaffRole[] = ["engineer"];
 export const CONTROL_ROLES: Readonly<Record<ControlCommand["type"], readonly StaffRole[]>> = {
   play: SIM, pause: SIM, speed: SIM, step: SIM, propose: SIM, takeover: SIM, reply: SIM, say: SIM, god: SIM, peek: SIM, lens: ["safety"], check_scenario: SIM,
   set_response_mode: SIM, set_llm_budget: SIM, trigger_chaos: SIM, clear_chaos: SIM, trigger_world_event: SIM, teen_stop: ["safety"],
@@ -165,6 +312,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
   let mode: Mode = realOnly ? "real" : opts.mode ?? "game";
   let modeRevision = 0;
   const sla = slaHours();
+  const clock: Clock = opts.clock ?? new RealClock();
   const sources = new Map<string, DataSource>();
   const starting = new Map<string, Promise<DataSource>>();
   const unsub = new Map<string, () => void>();
@@ -192,11 +340,11 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
     clearExpiryTimer(ws);
     const exp = ws.data.user.expiresAt;
     if (exp === undefined) return;
-    const delay = Math.min(Math.max(0, exp - Date.now()) + 50, MAX_TIMEOUT_MS);
+    const delay = Math.min(Math.max(0, exp - clock.now()) + 50, MAX_TIMEOUT_MS);
     const timer = setTimeout(() => {
       expiryTimers.delete(ws);
       if (!sockets.has(ws)) return;
-      if (recheck(ws) !== "closed" && ws.data.user.expiresAt !== undefined && ws.data.user.expiresAt > Date.now()) {
+      if (recheck(ws) !== "closed" && ws.data.user.expiresAt !== undefined && ws.data.user.expiresAt > clock.now()) {
         scheduleExpiry(ws);
       }
     }, delay);
@@ -254,7 +402,12 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
     const start = (async () => {
       const s: DataSource = m === "game"
         ? new (await import("./sources/game.ts")).GameSource({ ...opts.game, app })
-        : new RealSource({ ...opts.real, app, ...(opts.real?.appUrls?.[app] ? { appUrl: opts.real.appUrls[app] } : {}) });
+        : new RealSource({
+            ...opts.real,
+            ...(opts.real?.clock || opts.clock ? { clock: opts.real?.clock ?? opts.clock } : {}),
+            app,
+            ...(opts.real?.appUrls?.[app] ? { appUrl: opts.real.appUrls[app] } : {}),
+          });
       await s.init();
       syncKnown(k, s.state().members);
       sources.set(k, s);
@@ -316,22 +469,60 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
   if (adminToken && adminToken.length < (opts.minTokenLength ?? 32)) throw new Error(`OBSERVATORY_TOKEN is shorter than ${opts.minTokenLength ?? 32} characters`);
   if (adminToken) { const list = tokens.get(adminToken) ?? []; if (!list.some(g => g.role === "admin" && g.app === "*")) list.push({ role: "admin", app: "*" }); tokens.set(adminToken, list); }
   const cfAccessEnv = opts.platformEnv !== undefined ? { ...process.env, PLATFORM_ENV: opts.platformEnv } : process.env;
+  const tileUrl = resolveTileUrl(opts.tileUrl);
+  const rawMockUrl = opts.mockServicesUrl === false ? "" : (opts.mockServicesUrl ?? process.env.MOCK_SERVICES_URL ?? "");
+  const devLoopbackMockUrl = isDevLoopbackAllowed(cfAccessEnv)
+    ? (resolveDevLoopbackUrl(rawMockUrl, "", cfAccessEnv) || null)
+    : null;
   const cfAccessCertsUrl = opts.cfAccess?.certsUrl ?? (resolveDevLoopbackUrl(process.env.OBSERVATORY_CF_ACCESS_CERTS_URL, "", cfAccessEnv) || undefined);
   const access = trustCfAccess ? new AccessVerifier({
+    now: () => clock.now(),
     ...opts.cfAccess,
     team: opts.cfAccess?.team ?? process.env.OBSERVATORY_CF_ACCESS_TEAM ?? "",
     aud: opts.cfAccess?.aud ?? process.env.OBSERVATORY_CF_ACCESS_AUD ?? "",
     ...(cfAccessCertsUrl ? { certsUrl: cfAccessCertsUrl } : {}),
   }) : undefined;
   const development = opts.development ?? process.env.NODE_ENV !== "production";
-  const webRoutes = await buildWebRoutes(development);
+  const rawWebRoutes = await buildWebRoutes(development);
+  const resolvedTileTemplate = (() => {
+    if (!isSimulationLoopbackAllowed(cfAccessEnv)) return undefined;
+    const explicit = cfAccessEnv.OBSERVATORY_TILE_URL?.trim();
+    if (explicit) {
+      if (explicit.startsWith("/") && !explicit.startsWith("//") && !/[\r\n"'<>]/.test(explicit)) {
+        return explicit;
+      }
+      try {
+        const parsed = new URL(explicit.replace(/\{[zxy]\}/g, "0"));
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackHostname(parsed.hostname) && !parsed.username && !parsed.password && !/[\r\n"'<>]/.test(explicit)) {
+          return explicit;
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+    const mockBase = devLoopbackUrl(cfAccessEnv.MOCK_SERVICES_URL ?? cfAccessEnv.MARKETING_MOCK_BASE_URL, cfAccessEnv);
+    return mockBase ? `${mockBase}/tiles/{z}/{x}/{y}.png` : undefined;
+  })();
+  const webRoutes: Record<string, () => Response | Promise<Response>> = { ...rawWebRoutes };
+  if (resolvedTileTemplate && rawWebRoutes["/"]) {
+    const baseIndex = rawWebRoutes["/"];
+    const escapedTile = resolvedTileTemplate.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+    const metaTag = `<meta name="observatory-tile-url" content="${escapedTile}">`;
+    webRoutes["/"] = async () => {
+      const res = baseIndex();
+      const html = await res.text();
+      const patched = html.includes("</head>") ? html.replace("</head>", `  ${metaTag}\n</head>`) : `${metaTag}${html}`;
+      return new Response(patched, { status: res.status, headers: res.headers });
+    };
+  }
   const rolesUrl = opts.staffRolesUrl === false ? undefined : opts.staffRolesUrl ?? (trustCfAccess && (realOnly || mode === "real") ? opts.real?.url ?? process.env.NETWORK_DATABASE_URL ?? process.env.DATABASE_URL : undefined);
   const rolesSql = rolesUrl ? new SQL({ url: rolesUrl, max: 1, idleTimeout: 30, connection: { default_transaction_read_only: "on", application_name: "network-observatory-roles" } }) : undefined;
-  const stored = rolesSql ? new PgStaffRoles(rolesSql, opts.staffRolesEveryMs) : undefined;
+  const stored = rolesSql ? new PgStaffRoles(rolesSql, opts.staffRolesEveryMs, undefined, () => clock.now()) : undefined;
   await stored?.start();
   const auth = { tokens, trustCfAccess, roles, access, stored };
   const audit: AuditSink = opts.audit && "write" in opts.audit ? opts.audit : createAudit(opts.audit as { url?: string; dir?: string } | undefined);
-  const lab = new Lab({ ...opts.lab, disabled: realOnly });
+  const lab = new Lab({ ...opts.lab, clock, disabled: realOnly });
   const pUrl = opts.peopleUrl === false ? undefined : opts.peopleUrl ?? opts.real?.url ?? peopleUrl();
   let people: PeopleView | undefined;
   const costs = new CostView();
@@ -364,7 +555,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
     if (site) return site;
     const a = await authenticateStaff(req, auth);
     if (!("user" in a)) return json({ error: a.error }, a.status, a.status === 401 ? { "www-authenticate": "Bearer" } : undefined);
-    if (a.user.expiresAt !== undefined && a.user.expiresAt <= Date.now()) return json({ error: "sign-in expired" }, 401);
+    if (a.user.expiresAt !== undefined && a.user.expiresAt <= clock.now()) return json({ error: "sign-in expired" }, 401);
     if (!identityCheck && !identityServed(a.user.via === "sso", a.user.secondFactor === true)) {
       return json({ error: "sign in again through Cloudflare Access with a second factor", code: "second_factor_required" }, 403);
     }
@@ -372,7 +563,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
   }
   function recheck(ws: ServerWebSocket<WsData>, update?: ObsDelta): "ok" | "reset" | "closed" {
     const w = ws.data;
-    if (w.user.expiresAt !== undefined && w.user.expiresAt <= Date.now()) {
+    if (w.user.expiresAt !== undefined && w.user.expiresAt <= clock.now()) {
       clearExpiryTimer(ws);
       try { ws.close(WS_EXPIRED, "sign-in expired"); } catch {}
       sockets.delete(ws);
@@ -520,11 +711,106 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
     if (req.method !== "GET" && said && said !== seen) return modeChanged();
     try { return await h(req, u); } catch (e) { return fail(e); }
   };
-  const withAuth = <T extends { env?: EnvInfo }>(x: T): T => (x.env ? { ...x, env: { ...x.env, authRequired: true, ...(realOnly ? { realOnly: true } : {}) } } : x);
+  const withAuth = <T extends { env?: EnvInfo }>(x: T): T => (
+    x.env
+      ? {
+          ...x,
+          env: {
+            ...x.env,
+            authRequired: true,
+            tileUrl,
+            ...(realOnly ? { realOnly: true } : {}),
+            ...(devLoopbackMockUrl ? { mockBaseUrl: devLoopbackMockUrl } : {}),
+          },
+        }
+      : x
+  );
+
+  async function resolveMockTarget(seen: Mode, app: AppId): Promise<{ url: string; src?: DataSource } | null> {
+    if (!realOnly && seen === "game") {
+      const src = await source("game", app);
+      const url = src.mockBaseUrl ? await src.mockBaseUrl() : null;
+      return url ? { url: url.replace(/\/+$/, ""), src } : null;
+    }
+    if (devLoopbackMockUrl) return { url: devLoopbackMockUrl.replace(/\/+$/, "") };
+    return null;
+  }
+
+  let cachedManifest: {
+    version?: number;
+    services: EmulatorManifestEntryView[];
+    summary: { total: number; verified: number; unverified: number; stale: number };
+  } | null = null;
+
+  async function readManifestSummary(baseUrl: string | null, seen: Mode): Promise<EmulatorManifestResponse> {
+    let healthy = false;
+    if (baseUrl) {
+      try {
+        const probe = await fetch(`${baseUrl}/__control/state`, { signal: AbortSignal.timeout(1500) });
+        healthy = probe.ok;
+      } catch {
+        healthy = false;
+      }
+    }
+    try {
+      if (!cachedManifest) {
+        const raw = JSON.parse(await readFile(MANIFEST_URL, "utf8")) as {
+          version?: number;
+          entries?: Record<string, unknown>[];
+        };
+        const entries = Array.isArray(raw.entries) ? raw.entries : [];
+        const services: EmulatorManifestEntryView[] = entries
+          .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object" && typeof e.service === "string"))
+          .map(e => ({
+            service: String(e.service),
+            kind: typeof e.kind === "string" ? e.kind : "http",
+            provider: typeof e.provider === "string" ? e.provider : "vibestack-custom",
+            status: typeof e.status === "string" ? e.status : "unverified",
+            ...(typeof e.baseUrlEnv === "string" ? { baseUrlEnv: e.baseUrlEnv } : {}),
+            ...(Array.isArray(e.baseUrlEnvs) ? { baseUrlEnvs: e.baseUrlEnvs.map(String) } : {}),
+            ...(Array.isArray(e.aliases) ? { aliases: e.aliases.map(String) } : {}),
+            ...(Array.isArray(e.files) ? { files: e.files.map(String) } : {}),
+            ...(typeof e.notes === "string" ? { notes: e.notes } : {}),
+          }));
+        let verified = 0;
+        let unverified = 0;
+        let stale = 0;
+        for (const s of services) {
+          if (s.status === "verified") verified++;
+          else if (s.status === "stale") stale++;
+          else unverified++;
+        }
+        cachedManifest = {
+          ...(typeof raw.version === "number" ? { version: raw.version } : {}),
+          services,
+          summary: { total: services.length, verified, unverified, stale },
+        };
+      }
+      return {
+        ok: true,
+        ...(cachedManifest.version !== undefined ? { version: cachedManifest.version } : {}),
+        baseUrl,
+        healthy,
+        mode: seen,
+        summary: cachedManifest.summary,
+        services: cachedManifest.services,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        baseUrl,
+        healthy,
+        mode: seen,
+        summary: { total: 0, verified: 0, unverified: 0, stale: 0 },
+        services: [],
+        error: redactLogError(err),
+      };
+    }
+  }
 
   const lastRead = new Map<string, number>();
   async function record(u: StaffUser, app: AppId | undefined, e: Omit<AuditEntry, "at" | "actor" | "roles" | "mode" | "app">, m: Mode = mode): Promise<Response | undefined> {
-    const at = Date.now();
+    const at = clock.now();
     const k = staffReadMayDedupe(DEDUPED_READS.has(e.action) && e.ok, e.detail?.revealed === true)
       ? `${u.id}|${e.action}|${app}|${e.targetId}|${m}` : undefined;
     if (k && at - (lastRead.get(k) ?? -Infinity) < READ_AUDIT_DEDUPE_MS) return undefined;
@@ -551,7 +837,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
   };
   const SAFETY_REPORT_EVENTS: ReadonlySet<string> = new Set(["report_received", "minor_reported"]);
   function revealCurrent(u: StaffUser, app: AppId, readMode: Mode, until: number): boolean {
-    const now = Date.now();
+    const now = clock.now();
     return staffRevealMayDisclose(readMode === mode, currentSafety(u, app, readMode), u.expiresAt === undefined || u.expiresAt > now, until - now);
   }
   function revealFor(u: StaffUser, app: AppId, memberId: string, readMode = mode): RevealGrant | undefined {
@@ -656,6 +942,30 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
     maxRequestBodySize: MAX_API_BODY_BYTES,
     routes: {
       ...webRoutes,
+      "/api/tiles/:z/:x/:y": (req: Req) => {
+        const site = siteCheck(req);
+        if (site) return site;
+        const zRaw = req.params.z ?? "";
+        const xRaw = req.params.x ?? "";
+        const ySeg = req.params.y ?? "";
+        if (!/^\d+$/.test(zRaw) || !/^\d+$/.test(xRaw) || !/^\d+\.svg$/i.test(ySeg)) {
+          return json({ ok: false, error: "invalid tile coordinates" }, 400);
+        }
+        const z = Number(zRaw);
+        const x = Number(xRaw);
+        const y = Number(ySeg.slice(0, -4));
+        const maxCoord = 2 ** z;
+        if (z < 0 || z > 22 || !Number.isSafeInteger(x) || !Number.isSafeInteger(y) || x < 0 || y < 0 || x >= maxCoord || y >= maxCoord) {
+          return json({ ok: false, error: "tile coordinates out of range" }, 400);
+        }
+        return new Response(renderOfflineMapTile(z, x, y), {
+          headers: {
+            ...SECURITY_HEADERS,
+            "content-type": "image/svg+xml; charset=utf-8",
+            "cache-control": "public, max-age=86400",
+          },
+        });
+      },
       "/healthz": () => new Response(JSON.stringify({ ok: true }), { headers: { ...SECURITY_HEADERS, "content-type": "application/json" } }),
       "/api/health": global(() => json({ ok: true, mode })),
       "/api/me": global((_r, u) => json({ ...u, secondFactor: u.secondFactor === true, realOnly, apps: appsFor(u, mode), domains: domainsFor(u, mode), crossApp: canCrossApp(u), appInfo: consoleApps(sla) }), undefined, true),
@@ -743,7 +1053,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
       }),
       "/api/ws-ticket": {
         POST: guard((_r, u, app) => {
-          const now = Date.now();
+          const now = clock.now();
           for (const [t, x] of tickets) if (x.until <= now) tickets.delete(t);
           const ticket = randomBytes(24).toString("base64url");
           tickets.set(ticket, { user: u, app, until: now + WS_TICKET_MS });
@@ -887,12 +1197,12 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
             if (no) return no;
             return json({ ok: false, error: "a reveal lasts 5, 10 or 15 minutes", code: "bad_minutes" }, 400);
           }
-          const at = Date.now(), grant: RevealGrant = { memberId, reason, at, until: at + minutes * 60_000 };
+          const at = clock.now(), grant: RevealGrant = { memberId, reason, at, until: at + minutes * 60_000 };
           const no = await record(u, app, { action: "reveal", targetType: "member", targetId: memberId, reason, ok: true, detail: { minutes } });
           if (no) return no;
           if (revision !== modeRevision) return modeChanged();
           if (!revealCurrent(u, app, readMode, grant.until)) return forbidden("the reveal is no longer active");
-          const now = Date.now();
+          const now = clock.now();
           for (const [k, v] of reveals) if (v.until <= now) reveals.delete(k);
           reveals.set(revealKey(u, app, memberId, readMode), grant);
           return json({ ok: true, ...grant });
@@ -915,8 +1225,9 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
           if (parsed instanceof Response) return parsed;
           let cmd = parsed.body;
           if (!cmd || typeof cmd.type !== "string") return json({ ok: false, error: "bad command" }, 400);
-          const need = Object.hasOwn(CONTROL_ROLES, cmd.type) ? CONTROL_ROLES[cmd.type] : undefined;
-          if (!need) return json({ ok: false, error: "unknown command" }, 400);
+          const baseNeed = Object.hasOwn(CONTROL_ROLES, cmd.type) ? CONTROL_ROLES[cmd.type] : undefined;
+          if (!baseNeed) return json({ ok: false, error: "unknown command" }, 400);
+          const need: readonly StaffRole[] = cmd.type === "teen_stop" && !cmd.stop ? [] : baseNeed;
           const target = "oppId" in cmd ? { targetType: "opportunity" as const, targetId: cmd.oppId } : "memberId" in cmd ? { targetType: "member" as const, targetId: cmd.memberId } : cmd.type === "matching" ? { targetType: "config" as const, targetId: cmd.type } : {};
           const detail = auditDetail(cmd);
           if (!allowed(u, need, app, seen)) {
@@ -924,6 +1235,9 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
             return forbidden(`${cmd.type} needs ${["admin", ...need].join(" or ")} for ${app}`);
           }
           if (realOnly && GAME_ONLY.has(cmd.type)) return json({ ok: false, error: `${cmd.type} is off on this server (OBSERVATORY_REAL_ONLY=1)`, code: "real_only" }, 403);
+          if (cmd.type === "reset" && cmd.judge !== undefined && cmd.judge !== "stand-in" && cmd.judge !== "hold-every-item") {
+            return json({ ok: false, error: "judge must be stand-in or hold-every-item", code: "invalid_judge" }, 400);
+          }
           if (cmd.type === "review" && cmd.reason) {
             const r = toNetworkReason(app, cmd.reason, cmd.note);
             if (!r) return json({ ok: false, error: `unknown reason ${cmd.reason} for ${app}`, code: "unknown_reason" }, 400);
@@ -1011,7 +1325,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
             for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
             return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
           }
-          const now = Date.now();
+          const now = clock.now();
           if (!token || !Number.isSafeInteger(until) || until <= now) { await response.body?.cancel(); return json({ error: "This photo preview expired. Load it again." }, 409); }
           if (revision !== modeRevision) { await response.body?.cancel(); return modeChanged(); }
           for (const [k, v] of photoPreviews) if (v.until <= now) photoPreviews.delete(k);
@@ -1057,7 +1371,7 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
           if (!src.heldDecision) return json({ ok: false, error: "held texts exist on real data only", code: "real_only" }, 404);
           const photo = b.queue === "relay";
           const preview = photo ? photoPreviews.get(revealKey(u, app, `relay-photo:${b.id}`, seen)) : undefined;
-          if (photo && b.decision === "release" && (b.photoReviewed !== true || !preview || preview.until <= Date.now())) {
+          if (photo && b.decision === "release" && (b.photoReviewed !== true || !preview || preview.until <= clock.now())) {
             return json({ ok: false, error: "Load and review this selected photo before releasing it.", code: "photo_preview_required" }, 409);
           }
           const target = { targetType: "case" as const, targetId: `${b.queue}:${b.id}` };
@@ -1089,14 +1403,14 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
         const revision = modeRevision;
         if (seen !== "real") return json({ ok: false, error: "costs are recorded on real data only", code: "real_only" }, 404);
         const days = Number(new URL(req.url).searchParams.get("days")) || 14;
-        const r = await costs.summary(app, Date.now(), { days, everyApp: hasEverywhere(u, "admin") || hasEverywhere(u, "analyst") });
+        const r = await costs.summary(app, clock.now(), { days, everyApp: hasEverywhere(u, "admin") || hasEverywhere(u, "analyst") });
         if (revision !== modeRevision) return modeChanged();
         return r ? json({ ok: true, ...r }) : json({ ok: false, error: "no database configured", code: "not_configured" }, 503);
       }, ["analyst"]),
       "/api/config": guard(async (_r, _u, app, seen) => {
         const revision = modeRevision;
         const cfg = await (await source(seen, app)).config();
-        return revision === modeRevision ? json(cfg) : modeChanged();
+        return revision === modeRevision ? json({ ...cfg, tileUrl }) : modeChanged();
       }, ["analyst"]),
       "/api/gatherings": { GET: gatheringRoute("list"), POST: gatheringRoute("draft") },
       "/api/gatherings/:id/review": { POST: gatheringRoute("review") },
@@ -1252,66 +1566,246 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
         const decrypt = new URL(req.url).searchParams.get("decrypt") !== "0" && allowPayload;
         return json(await src.trajectoryDetail(traceId, { decrypt, allowPayload }));
       }, TRAJECTORY_ROLES),
+      "/api/mocks/manifest": guard(async (_req, u, app, seen) => {
+        const target = await resolveMockTarget(seen, app);
+        if (!target) return json({ ok: false, error: "mock services are off in real mode", code: "real_only" }, 403);
+        const no = await record(u, app, { action: "read_mock_manifest", targetType: "mock", ok: true }, seen);
+        if (no) return no;
+        return json(await readManifestSummary(target.url, seen));
+      }, SIM),
       "/api/mocks/traffic": guard(async (req, u, app, seen) => {
-        if (realOnly || seen !== "game") return json({ ok: false, error: "mock services are off in real mode", code: "real_only" }, 403);
+        const target = await resolveMockTarget(seen, app);
+        if (!target) return json({ ok: false, error: "mock services are off in real mode", code: "real_only" }, 403);
         const no = await record(u, app, { action: "read_mock_traffic", targetType: "mock", ok: true }, seen);
         if (no) return no;
-        const src = await source(seen, app);
-        if (!src.mockTraffic) return json({ ok: false, error: "mock services unavailable", code: "real_only" }, 403);
         const sp = new URL(req.url).searchParams;
+        const serviceParam = sp.get("service")?.trim() || undefined;
         const statusNum = sp.get("status") !== null ? Number(sp.get("status")) : undefined;
         const limitNum = sp.get("limit") !== null ? Number(sp.get("limit")) : undefined;
-        return json(await src.mockTraffic({
-          ...(sp.get("service") ? { service: sp.get("service")! } : {}),
-          ...(statusNum !== undefined && Number.isFinite(statusNum) ? { status: statusNum } : {}),
-          ...(limitNum !== undefined && Number.isFinite(limitNum) ? { limit: limitNum } : {}),
-        }));
+        if (target.src?.mockTraffic) {
+          try {
+            return json(await target.src.mockTraffic({
+              ...(serviceParam ? { service: serviceParam } : {}),
+              ...(statusNum !== undefined && Number.isFinite(statusNum) ? { status: statusNum } : {}),
+              ...(limitNum !== undefined && Number.isFinite(limitNum) ? { limit: limitNum } : {}),
+            }));
+          } catch {
+            return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          }
+        }
+        const params = new URLSearchParams();
+        if (serviceParam) params.set("service", serviceParam);
+        if (statusNum !== undefined && Number.isFinite(statusNum)) params.set("status", String(statusNum));
+        if (limitNum !== undefined && Number.isFinite(limitNum)) params.set("limit", String(Math.min(500, Math.max(1, limitNum))));
+        const upstream = await fetchMockUpstream(`${target.url}/_mock/traffic${params.size ? `?${params.toString()}` : ""}`);
+        if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+        const data = (await upstream.json().catch(() => ({}))) as {
+          entries?: unknown[];
+          stats?: { total?: number; byService?: Record<string, number>; byStatus?: Record<string, number> };
+        };
+        const entries = normalizeRawTrafficEntries(Array.isArray(data.entries) ? data.entries : []);
+        const byService: Record<string, number> = {};
+        const byStatus: Record<string, number> = {};
+        for (const e of entries) {
+          byService[e.service] = (byService[e.service] ?? 0) + 1;
+          const stKey = String(e.status);
+          byStatus[stKey] = (byStatus[stKey] ?? 0) + 1;
+        }
+        const upstreamStats = data.stats && typeof data.stats === "object" ? data.stats : undefined;
+        const stats = {
+          total: typeof upstreamStats?.total === "number" && Number.isFinite(upstreamStats.total) ? upstreamStats.total : entries.length,
+          byService: upstreamStats?.byService && typeof upstreamStats.byService === "object" ? upstreamStats.byService : byService,
+          byStatus: upstreamStats?.byStatus && typeof upstreamStats.byStatus === "object" ? upstreamStats.byStatus : byStatus,
+        };
+        return json({ entries, stats, baseUrl: target.url });
       }, SIM),
       "/api/mocks/chaos": {
         GET: guard(async (_req, u, app, seen) => {
-          if (realOnly || seen !== "game") return json({ ok: false, error: "mock chaos is off in real mode", code: "real_only" }, 403);
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock chaos is off in real mode", code: "real_only" }, 403);
           const no = await record(u, app, { action: "read_mock_chaos", targetType: "mock", ok: true }, seen);
           if (no) return no;
-          const src = await source(seen, app);
-          const rules = src.mockChaos ? await src.mockChaos() : [];
-          return json({ rules });
+          if (target.src?.mockChaos) return json({ rules: await target.src.mockChaos() });
+          const upstream = await fetchMockUpstream(`${target.url}/_mock/chaos`);
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = (await upstream.json().catch(() => ({}))) as { rules?: UnifiedChaosRule[] };
+          return json({ rules: Array.isArray(data.rules) ? data.rules : [] });
         }, SIM),
         POST: guard(async (req, u, app, seen) => {
-          if (realOnly || seen !== "game") return json({ ok: false, error: "mock chaos is off in real mode", code: "real_only" }, 403);
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock chaos is off in real mode", code: "real_only" }, 403);
           const parsed = await readJsonBody<{ rule?: UnifiedChaosRule } & Partial<UnifiedChaosRule>>(req, {});
           if (parsed instanceof Response) return parsed;
           const raw = (parsed.body.rule ?? parsed.body) as Partial<UnifiedChaosRule>;
-          if (!raw || typeof raw.id !== "string" || !raw.id.trim() || typeof raw.service !== "string" || !raw.fault || typeof raw.fault !== "object") {
-            return json({ ok: false, error: "chaos rule requires id, service, and fault", code: "invalid_chaos" }, 400);
+          if (!raw || typeof raw.id !== "string" || !isValidChaosId(raw.id.trim()) || typeof raw.service !== "string" || !raw.service.trim()) {
+            return json({ ok: false, error: "chaos rule requires valid id, service, and fault", code: "invalid_chaos" }, 400);
+          }
+          const faultErr = validateChaosFaultPayload(raw.fault);
+          if (faultErr) {
+            return json({ ok: false, error: faultErr, code: "invalid_chaos" }, 400);
           }
           const rule: UnifiedChaosRule = {
             id: raw.id.trim(),
             service: raw.service.trim(),
             ...(raw.pathPattern ? { pathPattern: raw.pathPattern } : {}),
             probability: typeof raw.probability === "number" && Number.isFinite(raw.probability) ? Math.max(0, Math.min(1, raw.probability)) : 1,
-            fault: raw.fault,
+            fault: raw.fault!,
             enabled: raw.enabled !== false,
           };
           const no = await record(u, app, { action: "write_mock_chaos", targetType: "mock", targetId: rule.id, ok: true, detail: { service: rule.service, fault: rule.fault.kind } }, seen);
           if (no) return no;
-          const src = await source(seen, app);
-          if (!src.addMockChaos) return json({ ok: false, error: "mock chaos unavailable", code: "real_only" }, 403);
-          const rules = await src.addMockChaos(rule);
-          return json({ ok: true, rule, rules });
-        }, SIM),
+          if (target.src?.addMockChaos) {
+            const rules = await target.src.addMockChaos(rule);
+            return json({ ok: true, rule, rules });
+          }
+          const upstream = await fetchMockUpstream(`${target.url}/_mock/chaos`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(rule),
+          });
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = (await upstream.json().catch(() => ({}))) as { rules?: UnifiedChaosRule[] };
+          return json({ ok: upstream.ok, rule, rules: Array.isArray(data.rules) ? data.rules : [] }, upstream.ok ? 200 : upstream.status);
+        }, MOCK_WRITE_ROLES),
       },
       "/api/mocks/chaos/:id": {
         DELETE: guard(async (req, u, app, seen) => {
-          if (realOnly || seen !== "game") return json({ ok: false, error: "mock chaos is off in real mode", code: "real_only" }, 403);
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock chaos is off in real mode", code: "real_only" }, 403);
           let id: string;
           try { id = decodeURIComponent(req.params.id!); } catch { return json({ ok: false, error: "invalid chaos rule id" }, 400); }
+          if (!isValidChaosId(id)) return json({ ok: false, error: "invalid chaos rule id" }, 400);
           const no = await record(u, app, { action: "delete_mock_chaos", targetType: "mock", targetId: id, ok: true }, seen);
           if (no) return no;
-          const src = await source(seen, app);
-          if (!src.deleteMockChaos) return json({ ok: false, error: "mock chaos unavailable", code: "real_only" }, 403);
-          const rules = await src.deleteMockChaos(id === "all" ? undefined : id);
-          return json({ ok: true, rules });
+          if (target.src?.deleteMockChaos) {
+            const rules = await target.src.deleteMockChaos(id === "all" ? undefined : id);
+            return json({ ok: true, rules });
+          }
+          const endpoint = id === "all" ? `${target.url}/_mock/chaos` : `${target.url}/_mock/chaos/${encodeURIComponent(id)}`;
+          const upstream = await fetchMockUpstream(endpoint, { method: "DELETE" });
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = (await upstream.json().catch(() => ({}))) as { rules?: UnifiedChaosRule[] };
+          return json({ ok: upstream.ok, rules: Array.isArray(data.rules) ? data.rules : [] }, upstream.ok ? 200 : upstream.status);
+        }, MOCK_WRITE_ROLES),
+      },
+      "/api/mocks/control/requests": guard(async (req, u, app, seen) => {
+        const target = await resolveMockTarget(seen, app);
+        if (!target) return json({ ok: false, error: "mock control plane is off in real mode", code: "real_only" }, 403);
+        const no = await record(u, app, { action: "read_mock_requests", targetType: "mock", ok: true }, seen);
+        if (no) return no;
+        const sp = new URL(req.url).searchParams;
+        const params = new URLSearchParams();
+        for (const k of ["path", "method", "namespace", "limit"]) {
+          const v = sp.get(k)?.trim();
+          if (v) params.set(k, v);
+        }
+        const upstream = await fetchMockUpstream(`${target.url}/__control/requests${params.size ? `?${params.toString()}` : ""}`);
+        if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+        const raw = await upstream.json().catch(() => ({ ok: false, requests: [] }));
+        const obj = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : { ok: false, requests: [] };
+        const normalizedRequests = normalizeControlRequests(obj.requests);
+        const total = typeof obj.total === "number" && Number.isFinite(obj.total) ? obj.total : normalizedRequests.length;
+        return json({ ...obj, total, requests: normalizedRequests, baseUrl: target.url }, upstream.ok ? 200 : upstream.status);
+      }, SIM),
+      "/api/mocks/control/state": guard(async (req, u, app, seen) => {
+        const target = await resolveMockTarget(seen, app);
+        if (!target) return json({ ok: false, error: "mock control plane is off in real mode", code: "real_only" }, 403);
+        const no = await record(u, app, { action: "read_mock_state", targetType: "mock", ok: true }, seen);
+        if (no) return no;
+        const sp = new URL(req.url).searchParams;
+        const params = new URLSearchParams();
+        for (const k of ["service", "namespace", "all"]) {
+          const v = sp.get(k)?.trim();
+          if (v) params.set(k, v);
+        }
+        const upstream = await fetchMockUpstream(`${target.url}/__control/state${params.size ? `?${params.toString()}` : ""}`);
+        if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+        const data = await upstream.json().catch(() => ({ ok: false }));
+        return json({ ...(typeof data === "object" && data !== null ? data : { ok: false }), baseUrl: target.url }, upstream.ok ? 200 : upstream.status);
+      }, SIM),
+      "/api/mocks/control/fault": {
+        GET: guard(async (req, u, app, seen) => {
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock control plane is off in real mode", code: "real_only" }, 403);
+          const no = await record(u, app, { action: "read_mock_fault", targetType: "mock", ok: true }, seen);
+          if (no) return no;
+          const ns = new URL(req.url).searchParams.get("namespace")?.trim();
+          const qs = ns ? `?namespace=${encodeURIComponent(ns)}` : "";
+          const upstream = await fetchMockUpstream(`${target.url}/__control/fault${qs}`);
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = await upstream.json().catch(() => ({ ok: false, armed: [] }));
+          return json(data, upstream.ok ? 200 : upstream.status);
         }, SIM),
+        POST: guard(async (req, u, app, seen) => {
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock control plane is off in real mode", code: "real_only" }, 403);
+          const parsed = await readJsonBody<Record<string, unknown>>(req, {});
+          if (parsed instanceof Response) return parsed;
+          const body = parsed.body ?? {};
+          const validationErr = validateControlFaultPayload(body);
+          if (validationErr) {
+            return json({ ok: false, error: validationErr, code: "invalid_fault" }, 400);
+          }
+          const no = await record(u, app, {
+            action: "write_mock_fault",
+            targetType: "mock",
+            targetId: typeof body.path === "string" ? body.path : typeof body.service === "string" ? body.service : "fault",
+            ok: true,
+            detail: {
+              ...(typeof body.service === "string" ? { service: body.service } : {}),
+              ...(typeof body.path === "string" ? { path: body.path } : {}),
+              ...(typeof body.status === "number" ? { status: body.status } : {}),
+              ...(typeof body.delayMs === "number" ? { delayMs: body.delayMs } : {}),
+              ...(body.stall === true ? { stall: true } : {}),
+            },
+          }, seen);
+          if (no) return no;
+          const upstream = await fetchMockUpstream(`${target.url}/__control/fault`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = await upstream.json().catch(() => ({ ok: false }));
+          if (body.clear === true) await target.src?.clearMockChaosCache?.();
+          return json(data, upstream.ok ? 200 : upstream.status);
+        }, MOCK_WRITE_ROLES),
+        DELETE: guard(async (req, u, app, seen) => {
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock control plane is off in real mode", code: "real_only" }, 403);
+          const no = await record(u, app, { action: "delete_mock_fault", targetType: "mock", ok: true }, seen);
+          if (no) return no;
+          const sp = new URL(req.url).searchParams;
+          const params = new URLSearchParams();
+          const ns = sp.get("namespace")?.trim();
+          const id = sp.get("id")?.trim();
+          if (ns) params.set("namespace", ns);
+          if (id) params.set("id", id);
+          const qs = params.size ? `?${params.toString()}` : "";
+          const upstream = await fetchMockUpstream(`${target.url}/__control/fault${qs}`, { method: "DELETE" });
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = await upstream.json().catch(() => ({ ok: false }));
+          return json(data, upstream.ok ? 200 : upstream.status);
+        }, MOCK_WRITE_ROLES),
+      },
+      "/api/mocks/control/reset": {
+        POST: guard(async (req, u, app, seen) => {
+          const target = await resolveMockTarget(seen, app);
+          if (!target) return json({ ok: false, error: "mock control plane is off in real mode", code: "real_only" }, 403);
+          const parsed = await readJsonBody<{ namespace?: string; all?: boolean }>(req, {});
+          if (parsed instanceof Response) return parsed;
+          const no = await record(u, app, { action: "reset_mock_control", targetType: "mock", ok: true }, seen);
+          if (no) return no;
+          const upstream = await fetchMockUpstream(`${target.url}/__control/reset`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(parsed.body ?? {}),
+          });
+          if (!upstream) return json({ ok: false, error: "mock services unavailable", code: "mock_unavailable" }, 503);
+          const data = await upstream.json().catch(() => ({ ok: false }));
+          await target.src?.clearMockChaosCache?.();
+          return json(data, upstream.ok ? 200 : upstream.status);
+        }, MOCK_WRITE_ROLES),
       },
       "/api/runs/diff": guard(async (req, _u, app, seen) => {
         const revision = modeRevision;
@@ -1415,11 +1909,11 @@ export async function createServer(opts: ServerOptions = {}): Promise<Observator
         if (ticket !== null) {
           const t = tickets.get(ticket);
           tickets.delete(ticket);
-          u = t && t.until > Date.now() && t.app === app ? t.user : json({ error: "bad or expired ticket" }, 401);
+          u = t && t.until > clock.now() && t.app === app ? t.user : json({ error: "bad or expired ticket" }, 401);
           if (!(u instanceof Response)) {
             // The ticket holds who asked up to 30 s ago: the sign-in may have expired, or a role may
             // have been taken away since. Check both again, as identify and recheck do.
-            if (u.expiresAt !== undefined && u.expiresAt <= Date.now()) return json({ error: "sign-in expired" }, 401);
+            if (u.expiresAt !== undefined && u.expiresAt <= clock.now()) return json({ error: "sign-in expired" }, 401);
             if (u.via === "sso") u = { ...staffUser(u.id, ssoGrants(u.id, auth), "sso"), ...(u.expiresAt !== undefined ? { expiresAt: u.expiresAt } : {}), secondFactor: u.secondFactor === true };
           }
         } else u = await identify(req);

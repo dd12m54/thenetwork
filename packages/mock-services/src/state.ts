@@ -41,7 +41,43 @@ export type MockServiceName =
   | "dating"
   | "events"
   | "exchange"
-  | "web";
+  | "web"
+  | "telemetry"
+  | "osm_tiles"
+  | "tiles"
+  | "webhooks_sink"
+  | "work_comms";
+
+export type MockServiceGroupName = "social" | "email" | "ads";
+
+export const MOCK_SERVICE_GROUPS: Readonly<Record<MockServiceGroupName, readonly MockServiceName[]>> = {
+  social: ["x", "instagram", "tiktok", "reddit", "linkedin", "discord"],
+  email: ["resend", "sendgrid", "postmark", "agentmail", "smtp", "gmail_web"],
+  ads: ["meta_ads", "google_ads", "tiktok_ads", "reddit_ads", "x_ads"],
+};
+
+export function normalizeMockServiceTag(raw: string): string {
+  return raw.trim().toLowerCase().replaceAll("-", "_");
+}
+
+export function expandMockServiceFilter(service: string): ReadonlySet<string> {
+  const norm = normalizeMockServiceTag(service);
+  if (norm in MOCK_SERVICE_GROUPS) {
+    return new Set<string>([norm, ...MOCK_SERVICE_GROUPS[norm as MockServiceGroupName]]);
+  }
+  return new Set<string>([norm]);
+}
+
+export function mockServiceMatches(filter: string, target: string): boolean {
+  const normFilter = normalizeMockServiceTag(filter);
+  if (normFilter === "*") return true;
+  const normTarget = normalizeMockServiceTag(target);
+  if (normFilter === normTarget) return true;
+  if (normFilter in MOCK_SERVICE_GROUPS) {
+    return (MOCK_SERVICE_GROUPS[normFilter as MockServiceGroupName] as readonly string[]).includes(normTarget);
+  }
+  return false;
+}
 
 export type SocialPlatform = "x" | "instagram" | "tiktok" | "reddit" | "linkedin" | "discord";
 
@@ -504,6 +540,13 @@ export interface TwilioVerifyState {
   bySid: Map<string, TwilioVerificationRecord>;
 }
 
+export interface WebhooksSinkState {
+  alerts: Array<{ receivedAtMs: number; format: "slack" | "json"; body: Record<string, unknown> }>;
+  opsHeartbeats: Array<{ receivedAtMs: number; method: string; path: string; query: string }>;
+  backupHeartbeats: Array<{ receivedAtMs: number; method: string; path: string; query: string }>;
+  attributions: Array<{ receivedAtMs: number; body: Record<string, unknown> }>;
+}
+
 export interface MockSessionState {
   sessionId: string;
   seed: number;
@@ -546,6 +589,62 @@ export interface MockSessionState {
   capturedRequests: CapturedMockRequest[];
   turnstileSites: Map<string, { hostname: string; singleUse?: boolean }>;
   turnstileUsedTokens: Set<string>;
+  webhooksSink: WebhooksSinkState;
+  workComms: WorkCommsState;
+}
+
+export interface WorkCommsEmailRecord {
+  id: string;
+  to: string[];
+  cc: string[];
+  from: string;
+  subject: string;
+  text?: string;
+  html?: string;
+  oppId?: string;
+  app?: string;
+  idempotencyKey?: string;
+  status: "sent" | "bounced";
+  createdAtMs: number;
+  bouncedAtMs?: number;
+  bounceReason?: string;
+}
+
+export interface WorkCommsMeetingRecord {
+  id: string;
+  title: string;
+  oppId?: string;
+  app?: string;
+  startAtMs: number;
+  durationMinutes: number;
+  participants: string[];
+  timezone?: string;
+  joinUrl: string;
+  hostUrl: string;
+  status: "scheduled" | "rescheduled" | "cancelled";
+  idempotencyKey?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface DailyRoomRecord {
+  id: string;
+  name: string;
+  privacy: "public" | "private";
+  url: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  config: Record<string, unknown>;
+}
+
+export interface WorkCommsState {
+  emails: WorkCommsEmailRecord[];
+  emailsById: Map<string, WorkCommsEmailRecord>;
+  emailsByIdempotency: Map<string, WorkCommsEmailRecord>;
+  bouncedRecipients: Set<string>;
+  meetings: Map<string, WorkCommsMeetingRecord>;
+  meetingsByIdempotency: Map<string, WorkCommsMeetingRecord>;
+  dailyRooms: Map<string, DailyRoomRecord>;
 }
 
 export const DEFAULT_MOCK_EPOCH_MS = Date.UTC(2026, 10, 1, 14, 0, 0);
@@ -655,6 +754,21 @@ export function createSessionState(sessionId: string, seed: number, startMs: num
     capturedRequests: [],
     turnstileSites: new Map(),
     turnstileUsedTokens: new Set(),
+    webhooksSink: {
+      alerts: [],
+      opsHeartbeats: [],
+      backupHeartbeats: [],
+      attributions: [],
+    },
+    workComms: {
+      emails: [],
+      emailsById: new Map(),
+      emailsByIdempotency: new Map(),
+      bouncedRecipients: new Set(),
+      meetings: new Map(),
+      meetingsByIdempotency: new Map(),
+      dailyRooms: new Map(),
+    },
   };
 }
 

@@ -13,6 +13,7 @@ import type {
   TrajectoryStatus,
 } from "../../../packages/core/src/trajectory/types.ts";
 import { BufferedTrajectoryWriter } from "../../../packages/core/src/trajectory/writer.ts";
+import { CANONICAL_GAME_BANDIT_ARMS } from "./bandit.ts";
 import {
   startMockServices,
   type MockServicesServer,
@@ -133,6 +134,7 @@ export interface MarketingGameSessionOptions {
   readonly onUpdate?: (state: MarketingSimStatePayload) => void;
   readonly onFunnelEvent?: (event: UnifiedFunnelEvent) => void;
   readonly externalTrajectoryWriter?: BufferedTrajectoryWriter;
+  readonly sharedMockServer?: MockServicesServer;
 }
 
 const VALID_SCENARIOS = new Set<string>([
@@ -154,16 +156,7 @@ const VALID_WORLD_EVENTS = new Set<string>([
   "venue_closure",
   "opt_out",
 ]);
-const VALID_BANDIT_ARMS = new Set<string>([
-  "creator_video",
-  "cold_email",
-  "street_fliering",
-  "bd_venue",
-  "vip_salon",
-  "community_reddit",
-  "event_luma",
-  "video_factory",
-]);
+const VALID_BANDIT_ARMS = new Set<string>(CANONICAL_GAME_BANDIT_ARMS);
 
 function describeVal(value: unknown): string {
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
@@ -204,6 +197,7 @@ export class MarketingGameSession {
   private readonly keyRing: MemoryTrajectoryKeyRing;
 
   private mockServer: MockServicesServer | null = null;
+  private readonly ownsMockServer: boolean;
   private simTrajectoryWriter: BufferedTrajectoryWriter | null = null;
   private coordinator: UnifiedSimCoordinator | null = null;
   private scenarioId: UnifiedScenarioId;
@@ -234,6 +228,8 @@ export class MarketingGameSession {
     this.onUpdate = opts.onUpdate;
     this.onFunnelEvent = opts.onFunnelEvent;
     this.externalTrajectoryWriter = opts.externalTrajectoryWriter;
+    this.mockServer = opts.sharedMockServer ?? null;
+    this.ownsMockServer = !opts.sharedMockServer;
     const masterKey =
       this.env.TRAJECTORY_MASTER_KEY?.trim() ||
       randomBytes(32).toString("hex");
@@ -801,10 +797,10 @@ export class MarketingGameSession {
       await this.simTrajectoryWriter.shutdown().catch(() => undefined);
       this.simTrajectoryWriter = null;
     }
-    if (this.mockServer) {
+    if (this.mockServer && this.ownsMockServer) {
       await this.mockServer.stop(true).catch(() => undefined);
-      this.mockServer = null;
     }
+    this.mockServer = null;
     this.coordinator = null;
   }
 }
