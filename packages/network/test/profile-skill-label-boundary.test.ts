@@ -16,6 +16,6 @@ describe("taxonomy skill labels in profile text", () => {
     expect(extractProfile("I am an HTML engineer.").skills).not.toContain("ml_engineering");
     expect(extractProfile("HTML engineer.").skills).not.toContain("ml_engineering");
     expect(extractProfile("I'm an unrated chess player.").skills).not.toContain("chess_strong");
-    expect(extractProfile("I play bassoon.").skills).not.toContain("bass");
+    expect(extractProfile("Plays bassoon.").skills).not.toContain("bass");
   });
 });
