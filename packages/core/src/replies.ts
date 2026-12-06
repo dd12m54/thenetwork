@@ -272,7 +272,7 @@ const RULES: Rule[] = [
   // Time refusals: "not thursday", "can't do tonight", "except fridays", "pero no el jueves".
   r("timeNeg", `(?:\\b(?:not(?: around| in town| free)?|no|except|excepto|menos|never|nunca)|\\b(?:can't|cannot|can not|won't|don't|no puedo)(?: do| make| make it)?)(?: on| the| el| los| la| this)?\\s+${DAY}\\b`),
   // Strong refusals (multi-word first).
-  r("no", "\\b(?:absolutely|definitely|certainly|totally|hell|heck|of course|obviously|surely|honestly|really|seriously|unfortunately|sadly|regrettably) (?:not|no)\\b", true),
+  r("no", "\\b(?:absolutely|definitely|def|certainly|totally|hell|heck|of course|obviously|surely|honestly|really|seriously|unfortunately|sadly|regrettably) (?:not|no)\\b", true),
   r("no", "\\b(?:claro|por supuesto|obvio|desde luego) que no\\b", true),
   r("no", `\\bregrettably\\b(?!,?\\s+(?:not|can't|cannot|no puedo)\\b[^.!?]*\\b(?:${DAY})\\b)`, true),
   r("no", SHARED_STRONG_NO_SRC, true),
@@ -501,7 +501,7 @@ export function classifyYesNo(text: string): ReplyAnswer {
 
 // -------------------------------------------------------------------------- repeat feedback
 
-const EXPLICIT_REPEAT = /^(?:(?:yes|yeah)[, ]+)?(?:(?:i would|i'd|would)(?: definitely| really)?(?: love to| like to)? |(?:i want to|let's) )(?:do (?:it|that)|meet(?: up)?|see (?:you|them|him|her|each other)|hang out|get together) again$/i;
+const EXPLICIT_REPEAT = /^(?:(?:yes|yeah)[, ]+)?(?:(?:i would|i'd|would)(?: definitely| really)?(?: love to| like to)? |(?:i want to|let's) )(?:do (?:it|that)|meet(?: up)?|see (?:you|them|him|her|each other)|hang out|get together) again(?:\s+(?:soon|sometime))?$/i;
 const PLAN_REPEAT_COURTESY = /^\s*(?:no (?:worr(?:y|ies)|rush|pressure|problem|probs?|stress|sweat|biggie|plans that day)(?: at all| there)?|(?:it'?s a )?no[- ]brainer)(?:\s*[,!.;:—–]+\s*|\s*$)/;
 const PLAN_REPEAT_CONTEXT = /^(?:(?:we (?:all|both)|i) (?:came|made it|showed up)|(?:it|that) was (?:great|fun|nice)|we clicked)$/;
 const PLAN_REPEAT_ANSWER = /^(?:(?:so )?(?:yes|yeah|yep|definitely|absolutely|for sure)(?: again)?|again for sure|count me in(?: for the next one| next time)?|sign me up|i'm down to do it again)$/;
