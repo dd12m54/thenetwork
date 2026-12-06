@@ -408,6 +408,20 @@ describe.skipIf(!pgAvailable)("network service, several apps (Postgres)", () => 
     expect(parseJoinText("Sounds good, 7 works for me", words, true, 20261122).age).toBeUndefined();
   }, T);
 
+  test("shared line: a member joining another app completes it with the first name asked for after an age", async () => {
+    const clock = new SimClock(START);
+    const { s, directs } = service(clock);
+    const p = newPhone();
+    expect(await text(s, clock, p, "Sam 29", { app: FR })).toBe("joined");
+    expect(await text(s, clock, p, "slop")).toBe("join_asked");
+    expect(await text(s, clock, p, "29")).toBe("join_asked");
+    expect(directs.at(-1)).toEqual({ app: "slop", to: p, body: copyFor(brandOf(APPS.slop)).joinNeedName });
+    expect(await text(s, clock, p, "Sam")).toBe("joined");
+    const slopMember = (await memberOf("slop", p))!;
+    expect(slopMember.account_status).toBe("active");
+    expect((await sql`select first_name from platform.memberships where member_id = ${slopMember.id}`)[0].first_name).toBe("Sam");
+  }, T);
+
   test("a plain name, age and supported city joins without moving the person's home to the matching city", async () => {
     const clock = new SimClock(START);
     const { s } = service(clock);
