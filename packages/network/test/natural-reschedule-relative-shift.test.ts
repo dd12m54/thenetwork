@@ -152,4 +152,134 @@ describe("parseNaturalReschedule relative duration shifts", () => {
       proposedAt: ORIGINAL_AT - 90 * MINUTE,
     });
   });
+
+  it("reads 'the start' as the reschedule object in direction-led relative shifts", () => {
+    expect(
+      parseNaturalReschedule("push the start back 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT + 30 * MINUTE,
+    });
+
+    expect(
+      parseNaturalReschedule("move the start back 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT + 30 * MINUTE,
+    });
+
+    expect(
+      parseNaturalReschedule("shift the start later by 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT + 30 * MINUTE,
+    });
+
+    expect(
+      parseNaturalReschedule("move the start up an hour", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT - HOUR,
+    });
+
+    expect(
+      parseNaturalReschedule("push the start back 1 hour and 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT + 90 * MINUTE,
+    });
+
+    expect(
+      parseNaturalReschedule("can we push the start back an hour?", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT + HOUR,
+    });
+
+    expect(
+      parseNaturalReschedule("bump the start back 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT + 30 * MINUTE,
+    });
+
+    expect(
+      parseNaturalReschedule("move the start earlier by 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toEqual({
+      kind: "request",
+      originalAt: ORIGINAL_AT,
+      proposedAt: ORIGINAL_AT - 30 * MINUTE,
+    });
+
+    expect(
+      parseNaturalReschedule("don't push the start back an hour", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      parseNaturalReschedule("do not move the start back 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      parseNaturalReschedule("move the start by 30 minutes", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      parseNaturalReschedule("push the start by 2 hours", {
+        nowMs: NOW_MS,
+        tz: TZ,
+        originalAt: ORIGINAL_AT,
+      }),
+    ).toBeUndefined();
+  });
 });
