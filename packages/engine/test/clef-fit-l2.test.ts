@@ -24,4 +24,10 @@ describe("clef-fit l2 selection", () => {
     expect(pickL2(cv([Infinity, Infinity, Infinity, Infinity, Infinity, Infinity, Infinity]))).toBe(0.3);
     expect(pickL2([])).toBe(0.01);
   });
+
+  test("a NaN loss counts as Infinity instead of poisoning the selection", () => {
+    expect(pickL2(cv([NaN, 0.69, NaN, NaN, NaN, NaN, NaN]))).toBe(0.001);
+    expect(pickL2(cv([NaN, 0.69, 0.69005, 1, 1, 1, 1]))).toBe(0.003);
+    expect(pickL2(cv([NaN, NaN, NaN, NaN, NaN, NaN, NaN]))).toBe(0.3);
+  });
 });

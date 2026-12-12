@@ -149,8 +149,11 @@ export const L2_GRID = [0.0003, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3] as const;
 /** Smallest CV loss; ties (within 1e-4 of it) go to the stronger penalty. */
 export function pickL2(cv: readonly { l2: number; logLoss: number }[]): number {
   if (!cv.length) return 0.01;
-  const best = Math.min(...cv.map(c => c.logLoss));
-  return Math.max(...cv.filter(c => c.logLoss - best < 1e-4 || c.logLoss === best).map(c => c.l2));
+  // A NaN loss (e.g. a NaN feature reaching evalHead) counts as Infinity: left as-is it would
+  // poison Math.min, empty the tie band, and return Math.max() of nothing (-Infinity) as l2.
+  const loss = (c: { logLoss: number }) => (Number.isNaN(c.logLoss) ? Infinity : c.logLoss);
+  const best = Math.min(...cv.map(loss));
+  return Math.max(...cv.filter(c => loss(c) - best < 1e-4 || loss(c) === best).map(c => c.l2));
 }
 
 /** Fit one head on pairs (one dimension's labels). `l2: "auto"` = 4-fold CV over L2_GRID. */
