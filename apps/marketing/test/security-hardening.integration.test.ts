@@ -104,7 +104,6 @@ describe("Marketing security hardening regressions (#1, #4, #5a, #9)", () => {
       { AWS_EXECUTION_ENV: "AWS_ECS_FARGATE" },
       { ECS_CONTAINER_METADATA_URI: "http://169.254.170.2/v4" },
       { K_SERVICE: "marketing" },
-      { GOOGLE_CLOUD_PROJECT: "marketing" },
     ];
     for (const marker of platformMarkers) {
       for (const envName of [{ NODE_ENV: "development" }, { NODE_ENV: "test" }, { MARKETING_ENV: "local" }]) {
@@ -119,6 +118,22 @@ describe("Marketing security hardening regressions (#1, #4, #5a, #9)", () => {
       env: { NODE_ENV: "development", RAILWAY_ENVIRONMENT: "production" },
     })).toThrow("must be configured in staging/production");
     expect(resolveRuntimeEnvironment({ NODE_ENV: "test", MARKETING_LIVE_BILLING: "1" })).toBe("test");
+    // GOOGLE_CLOUD_PROJECT is routinely set on local gcloud/ADC machines, so it
+    // stays in the weaker deploy-marker tier that an explicit dev name overrides.
+    expect(
+      resolveRuntimeEnvironment({ NODE_ENV: "development", GOOGLE_CLOUD_PROJECT: "marketing" }),
+    ).toBe("dev");
+    expect(
+      isExplicitDevOrTestEnvironment({ NODE_ENV: "development", GOOGLE_CLOUD_PROJECT: "marketing" }),
+    ).toBe(true);
+    expect(
+      resolveMockBaseUrl({
+        NODE_ENV: "development",
+        GOOGLE_CLOUD_PROJECT: "marketing",
+        MARKETING_MOCK_BASE_URL: "http://127.0.0.1:4100",
+      }),
+    ).toBe("http://127.0.0.1:4100");
+    expect(resolveRuntimeEnvironment({ GOOGLE_CLOUD_PROJECT: "marketing" })).toBe("production");
     expect(resolveRuntimeEnvironment({ NODE_ENV: "development" })).toBe("dev");
   });
 
