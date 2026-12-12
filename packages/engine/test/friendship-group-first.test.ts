@@ -57,6 +57,16 @@ describe("attendedGroup group_first credit", () => {
     expect(attendedGroup(w, "c")).toBe(false);
   });
 
+  it("does not credit a legacy no-show record that carries no noShowBy mark", () => {
+    const w = worldWith([
+      record("o1:fb:a", ["a", "b", "c"], "completed"),
+      record("o1:fb:c", ["a", "b", "c"], "no_show"),
+    ]);
+    expect(attendedGroup(w, "a")).toBe(true);
+    expect(attendedGroup(w, "b")).toBe(true);
+    expect(attendedGroup(w, "c")).toBe(false);
+  });
+
   it("does not credit a no-show in a group of four, and keeps the attendees", () => {
     const w = worldWith([
       record("o1:fb:a", ["a", "b", "c", "d"], "completed"),
