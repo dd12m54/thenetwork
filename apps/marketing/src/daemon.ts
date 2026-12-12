@@ -367,6 +367,7 @@ export class MarketingAutopilotDaemon {
           STATE_KEY_PAUSED_QUEUES,
           Object.fromEntries(this.pausedQueues.entries()),
           [],
+          true,
         );
       }
     })();
@@ -509,7 +510,14 @@ export class MarketingAutopilotDaemon {
     key: string,
     value: unknown,
     errors: string[],
+    requiresHydration = false,
   ): Promise<void> {
+    // The map states are persisted as whole-map snapshots. When hydration
+    // failed, the in-memory map is only the entries seen since boot, so
+    // writing it would erase persisted entries this process never read
+    // (paused queues, emitted follow-ups, bandit cadence). Keep the change
+    // in memory; a later tick hydrates and the next write carries both.
+    if (requiresHydration && !this.runtimeStateHydrated) return;
     if (typeof this.store.setRuntimeState !== "function") return;
     try {
       await this.store.setRuntimeState(key, value);
@@ -973,6 +981,7 @@ export class MarketingAutopilotDaemon {
             STATE_KEY_BANDIT_CADENCE,
             Object.fromEntries(this.banditRebalanceState.entries()),
             errors,
+            true,
           );
 
           this.emit("bandit_rebalanced", {
@@ -1117,6 +1126,7 @@ export class MarketingAutopilotDaemon {
         STATE_KEY_EMITTED_FOLLOWUPS,
         Object.fromEntries(this.emittedFollowUps.entries()),
         errors,
+        true,
       );
     }
   }
