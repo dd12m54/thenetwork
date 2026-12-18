@@ -110,13 +110,14 @@ export interface LineMetrics {
 export async function lineMetrics(sql: SQL): Promise<LineMetrics> {
   const rows = ((await sql`select action, at from platform.line_safety where action <> 'none' order by at, action`) as { action: string; at: Date }[])
     .map(r => ({ action: r.action, since: new Date(r.at).getTime() }));
-  const seenActions = new Set<string>();
-  const restricted = rows.filter(r => {
-    const key = String(r.action).trim().toLowerCase();
-    if (!Number.isFinite(r.since) || seenActions.has(key)) return false;
-    seenActions.add(key);
-    return true;
-  });
+  const byAction = new Map<string, { action: string; since: number }>();
+  for (const r of rows) {
+    const action = String(r.action).trim().toLowerCase();
+    const kept = byAction.get(action);
+    if (!kept) byAction.set(action, { action, since: r.since });
+    else if (!Number.isFinite(kept.since) && Number.isFinite(r.since)) kept.since = r.since;
+  }
+  const restricted = [...byAction.values()];
   const leak = (await sql`select app_id, count(*)::int as n from platform.outbound where status = 'parked_leak_review' group by app_id order by app_id`) as { app_id: string; n: number }[];
   return { restricted, leakReview: Object.fromEntries(leak.map(r => [r.app_id, r.n])) };
 }
@@ -346,7 +347,7 @@ export function evaluate(m: Pick<OpsMetrics, "networks" | "cost"> & { uptimeMs?:
   else if (m.line) {
     const r = m.line.restricted;
     if (r.length) {
-      const what = r.map(x => `"${x.action}" since ${new Date(x.since).toISOString().slice(0, 16)}Z`).join(", ");
+      const what = r.map(x => `"${x.action}" since ${Number.isFinite(x.since) ? `${new Date(x.since).toISOString().slice(0, 16)}Z` : "an unknown time"}`).join(", ");
       out.push({ key: "line_safety", level: "bad", count: r.length, text: `Blooio put the shared line under a safety action (${what}): new and agent texts wait; STOP and HELP still go. Check the Blooio dashboard.` });
     }
     for (const [app, n] of Object.entries(m.line.leakReview)) {
